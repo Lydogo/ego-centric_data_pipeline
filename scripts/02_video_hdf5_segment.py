@@ -442,9 +442,9 @@ def main():
         print(f"错误: 在 {processed_dir} 下未找到 Right_CameraRecord*.json", file=sys.stderr)
         sys.exit(1)
 
-    full_video_path = _find_file(processed_dir, "Undisorted", ".mp4")
+    full_video_path = _find_file(processed_dir, "Undistorted", ".mp4")
     if full_video_path is None:
-        print(f"错误: 在 {processed_dir} 下未找到 Undisorted*.mp4", file=sys.stderr)
+        print(f"错误: 在 {processed_dir} 下未找到 Undistorted*.mp4", file=sys.stderr)
         sys.exit(1)
 
     full_action_h5_path = os.path.join(processed_dir, "tracking_pose.h5")
