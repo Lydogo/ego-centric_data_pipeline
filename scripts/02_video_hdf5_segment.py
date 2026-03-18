@@ -352,6 +352,14 @@ def run_segment_pipeline(
     if skip_inspect:
         segs = [seg for seg in segs if not seg.is_inspect]
 
+    import shutil
+    action_parquets_dir = os.path.join(os.path.dirname(output_action_dir), "action_parquets")
+    for d in (output_video_dir, output_action_dir, action_parquets_dir):
+        if os.path.isdir(d):
+            shutil.rmtree(d)
+
+    print(f"过滤后剩余 {len(segs)} 个片段 (原始 {len(load_segments_from_json(json_path))} 个)")
+
     full_video_meta = load_full_video_meta(full_video_path) # 大约花费 3s
     full_action_h5_buffer = load_full_action_h5(full_action_h5_path)
 
