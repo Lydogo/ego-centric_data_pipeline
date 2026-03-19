@@ -541,6 +541,7 @@ def generate_info(
             features[col] = {"dtype": dtype, "shape": shape, "names": names}
 
     # --- 视频特征 ---
+    detected_fps: float | None = None
     video_keys = _discover_video_keys(dataset_dir)
     for vk in video_keys:
         sample_video = _find_sample_video(dataset_dir, vk)
@@ -551,6 +552,8 @@ def generate_info(
         if probe:
             height, width = probe["height"], probe["width"]
             video_fps = probe["fps"]
+            if detected_fps is None:
+                detected_fps = video_fps
         else:
             height, width, video_fps = 480, 640, float(fps)
 
@@ -567,11 +570,16 @@ def generate_info(
             },
         }
 
+    # 数据集帧率：优先从视频自动探测，CLI --fps 仅作为 fallback
+    actual_fps = int(detected_fps) if detected_fps is not None else fps
+    if detected_fps is not None and int(detected_fps) != fps:
+        print(f"  注意: 从视频探测到帧率 {detected_fps}，覆盖 CLI 指定的 --fps {fps}")
+
     # --- 组装 ---
     info = {
         "codebase_version": _CODEBASE_VERSION,
         "robot_type": robot_type,
-        "fps": fps,
+        "fps": actual_fps,
         "total_episodes": total_episodes,
         "total_frames": total_frames,
         "total_tasks": total_tasks,

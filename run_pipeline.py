@@ -3,9 +3,17 @@
 Pico EgoData → LeRobot v2.1 一键处理流水线
 
 用法:
-  python run_pipeline.py /home/ljx/projects/pico_egadata_pipline/example/inputs/2026-03-18-16-55-57-PA9410MGK8110108G /home/ljx/projects/pico_egadata_pipline/example/outputs --skip-idle --mode hand
-  python run_pipeline.py /path/to/raw_data /path/to/lerobot_output --skip-idle --mode hand
-  python run_pipeline.py /path/to/raw_data /path/to/lerobot_output --start-from 3
+  # 单个会话
+  python run_pipeline.py /path/to/session_dir /path/to/output --skip-idle --mode hand
+
+  # 批量处理：自动遍历父目录下的所有子文件夹
+  python run_pipeline.py /path/to/parent_dir /path/to/output --batch --skip-idle --mode hand
+
+  # 批量处理 + 自动合并为一个数据集
+  python run_pipeline.py /path/to/parent_dir /path/to/output --batch --auto-merge --skip-idle --mode hand
+
+  # 断点续跑
+  python run_pipeline.py /path/to/raw_data /path/to/output --start-from 3
 
 流水线步骤:
   1. tracking TXT → HDF5  &  视频去畸变  (可并行)
@@ -147,52 +155,27 @@ def step5(
     _run(cmd, "Step 5: 生成 LeRobot meta/")
 
 
-def main():
-    parser = argparse.ArgumentParser(
-        description="Pico EgoData → LeRobot v2.1 一键处理流水线",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-示例:
-  %(prog)s /data/session_001 /output/lerobot_dataset
-  %(prog)s /data/session_001 /output/lerobot_dataset --skip-idle --mode hand
-  %(prog)s /data/session_001 /output/lerobot_dataset --start-from 3
-        """,
+def _is_raw_data_dir(path: Path) -> bool:
+    """判断目录是否为原始采集会话目录（包含视频或追踪数据文件）。"""
+    indicators = (
+        list(path.glob("CameraRecord*.mp4"))
+        + list(path.glob("trackingData_*.txt"))
+        + list(path.glob("camera_params.json"))
     )
-    parser.add_argument("data_dir", type=str, help="原始数据采集目录 (含 CameraRecord*.mp4, trackingData_*.txt 等)")
-    parser.add_argument("output_dir", type=str, help="LeRobot 数据集输出目录")
+    return len(indicators) > 0
 
-    g_seg = parser.add_argument_group("Step 2 切分选项")
-    g_seg.add_argument("--skip-idle", action="store_true", help="跳过 Idle 类型片段")
-    g_seg.add_argument("--skip-inspect", action="store_true", help="跳过 Inspect 类型片段")
 
-    g_parquet = parser.add_argument_group("Step 3 Parquet 选项")
-    g_parquet.add_argument("--mode", choices=["hand", "gripper"], default="gripper",
-                           help="训练数据模式 (默认: gripper)")
-    g_parquet.add_argument("--force-fps", type=float, default=None,
-                           help="强制将时间戳替换为均匀 N fps 间隔 (如 30)")
+def _discover_session_dirs(parent: Path) -> list[Path]:
+    """在父目录下发现所有原始采集会话子目录，按名称排序。"""
+    sessions = sorted(
+        d for d in parent.iterdir()
+        if d.is_dir() and not d.name.startswith(".") and _is_raw_data_dir(d)
+    )
+    return sessions
 
-    g_lerobot = parser.add_argument_group("Step 4-5 LeRobot 选项")
-    g_lerobot.add_argument("--video-key", default="observation.images.cam_high",
-                           help="LeRobot 视频特征名 (默认: observation.images.cam_high)")
-    g_lerobot.add_argument("--robot-type", default="pico_ego", help="机器人类型 (默认: pico_ego)")
-    g_lerobot.add_argument("--fps", type=int, default=30, help="数据集帧率 (默认: 30)")
-    g_lerobot.add_argument("--video-codec", default="av1", help="视频编码 (默认: av1)")
-    g_lerobot.add_argument("--video-pix-fmt", default="yuv420p", help="视频像素格式 (默认: yuv420p)")
 
-    g_ctrl = parser.add_argument_group("流程控制")
-    g_ctrl.add_argument("--start-from", type=int, choices=[1, 2, 3, 4, 5], default=1,
-                        help="从第 N 步开始执行 (跳过之前的步骤，用于断点续跑)")
-    g_ctrl.add_argument("--stop-after", type=int, choices=[1, 2, 3, 4, 5], default=5,
-                        help="执行到第 N 步后停止")
-    g_ctrl.add_argument("--debug", action="store_true",
-                        help="保留 _segments 中间产物目录 (默认流水线结束后删除)")
-    g_ctrl.add_argument("--python", default=sys.executable,
-                        help=f"Python 解释器路径 (默认: {sys.executable})")
-
-    args = parser.parse_args()
-
-    data_dir = Path(args.data_dir).resolve()
-    output_dir = Path(args.output_dir).resolve()
+def run_single(args, data_dir: Path, output_dir: Path) -> None:
+    """对单个采集会话目录执行流水线。"""
     segments_dir = output_dir / "_segments"
     py = args.python
 
@@ -248,6 +231,179 @@ def main():
     print(f"  ✓ 流水线完成!  总耗时: {total_elapsed:.1f}s")
     print(f"  LeRobot 数据集: {output_dir}")
     print(f"{'='*60}")
+
+
+def run_batch(args) -> None:
+    """批量模式：遍历父目录下所有采集会话子目录，逐个处理。"""
+    parent_dir = Path(args.data_dir).resolve()
+    output_root = Path(args.output_dir).resolve()
+    py = args.python
+
+    if not parent_dir.is_dir():
+        print(f"错误: 输入目录不存在: {parent_dir}", file=sys.stderr)
+        sys.exit(1)
+
+    sessions = _discover_session_dirs(parent_dir)
+    if not sessions:
+        print(f"错误: 在 {parent_dir} 下未找到任何有效的采集会话目录", file=sys.stderr)
+        print("  (有效目录应包含 CameraRecord*.mp4 / trackingData_*.txt / camera_params.json)",
+              file=sys.stderr)
+        sys.exit(1)
+
+    print("=" * 60)
+    print("  Pico EgoData → LeRobot v2.1 Pipeline  [批量模式]")
+    print("=" * 60)
+    print(f"  父目录:    {parent_dir}")
+    print(f"  输出根目录: {output_root}")
+    print(f"  发现会话:  {len(sessions)} 个")
+    for i, s in enumerate(sessions, 1):
+        print(f"    {i}. {s.name}")
+    print(f"  模式:      {args.mode}")
+    print(f"  Python:    {py}")
+    print("=" * 60)
+
+    batch_t0 = time.time()
+    succeeded: list[str] = []
+    failed: list[tuple[str, str]] = []
+    session_output_dirs: list[Path] = []
+
+    for idx, session_dir in enumerate(sessions, 1):
+        session_output = output_root / session_dir.name
+
+        print(f"\n{'#'*60}")
+        print(f"  [{idx}/{len(sessions)}] 处理: {session_dir.name}")
+        print(f"{'#'*60}")
+
+        try:
+            run_single(args, session_dir, session_output)
+            succeeded.append(session_dir.name)
+            session_output_dirs.append(session_output)
+        except SystemExit as e:
+            if e.code != 0:
+                failed.append((session_dir.name, f"exit code {e.code}"))
+                print(f"\n⚠ 会话 {session_dir.name} 处理失败，继续下一个...")
+            else:
+                succeeded.append(session_dir.name)
+                session_output_dirs.append(session_output)
+        except Exception as e:
+            failed.append((session_dir.name, str(e)))
+            print(f"\n⚠ 会话 {session_dir.name} 处理异常: {e}，继续下一个...")
+
+    # 自动合并
+    merge_ok = False
+    if args.auto_merge:
+        if len(session_output_dirs) >= 2:
+            merged_dir = output_root / "_merged"
+            print(f"\n{'#'*60}")
+            print(f"  合并 {len(session_output_dirs)} 个数据集 → {merged_dir}")
+            print(f"{'#'*60}")
+
+            merge_cmd = [
+                py, str(SCRIPTS_DIR / "05_merge_lerobot_datasets.py"),
+                "--input-dirs", *[str(d) for d in session_output_dirs],
+                "--output-dir", str(merged_dir),
+                "--force",
+            ]
+            merge_result = subprocess.run(merge_cmd)
+            if merge_result.returncode == 0:
+                merge_ok = True
+            else:
+                print(f"\n⚠ 数据集合并失败 (exit {merge_result.returncode})", file=sys.stderr)
+        elif len(session_output_dirs) == 1:
+            print(f"\n⚠ 仅 1 个会话成功，跳过合并 (合并至少需要 2 个数据集)")
+        else:
+            print(f"\n⚠ 无成功会话，跳过合并")
+
+    batch_elapsed = time.time() - batch_t0
+    print(f"\n{'='*60}")
+    print(f"  批量处理完成!  总耗时: {batch_elapsed:.1f}s")
+    print(f"  成功: {len(succeeded)}/{len(sessions)}")
+    if succeeded:
+        for name in succeeded:
+            print(f"    ✓ {name}")
+    if failed:
+        print(f"  失败: {len(failed)}/{len(sessions)}")
+        for name, reason in failed:
+            print(f"    ✗ {name}: {reason}")
+    if args.auto_merge:
+        if merge_ok:
+            print(f"  合并数据集: {output_root / '_merged'}")
+        elif len(session_output_dirs) >= 2:
+            print(f"  ✗ 合并失败，各会话独立数据集仍可用")
+    print(f"{'='*60}")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Pico EgoData → LeRobot v2.1 一键处理流水线",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+示例:
+  # 单个会话
+  %(prog)s /data/session_001 /output/lerobot_dataset --skip-idle --mode hand
+
+  # 批量处理父目录下的所有会话
+  %(prog)s /data/parent_dir /output/lerobot_output --batch --skip-idle --mode hand
+
+  # 批量处理 + 自动合并
+  %(prog)s /data/parent_dir /output/lerobot_output --batch --auto-merge --skip-idle --mode hand
+        """,
+    )
+    parser.add_argument("data_dir", type=str,
+                        help="原始数据目录: 单个会话目录 或 --batch 时为包含多个会话的父目录")
+    parser.add_argument("output_dir", type=str, help="LeRobot 数据集输出目录")
+
+    g_seg = parser.add_argument_group("Step 2 切分选项")
+    g_seg.add_argument("--skip-idle", action="store_true", help="跳过 Idle 类型片段")
+    g_seg.add_argument("--skip-inspect", action="store_true", help="跳过 Inspect 类型片段")
+
+    g_parquet = parser.add_argument_group("Step 3 Parquet 选项")
+    g_parquet.add_argument("--mode", choices=["hand", "gripper"], default="gripper",
+                           help="训练数据模式 (默认: gripper)")
+    g_parquet.add_argument("--force-fps", type=float, default=None,
+                           help="强制将时间戳替换为均匀 N fps 间隔 (如 30)")
+
+    g_lerobot = parser.add_argument_group("Step 4-5 LeRobot 选项")
+    g_lerobot.add_argument("--video-key", default="observation.images.cam_high",
+                           help="LeRobot 视频特征名 (默认: observation.images.cam_high)")
+    g_lerobot.add_argument("--robot-type", default="pico_ego", help="机器人类型 (默认: pico_ego)")
+    g_lerobot.add_argument("--fps", type=int, default=30, help="数据集帧率 (默认: 30)")
+    g_lerobot.add_argument("--video-codec", default="av1", help="视频编码 (默认: av1)")
+    g_lerobot.add_argument("--video-pix-fmt", default="yuv420p", help="视频像素格式 (默认: yuv420p)")
+
+    g_batch = parser.add_argument_group("批量处理")
+    g_batch.add_argument("--batch", action="store_true",
+                         help="批量模式: data_dir 为父目录，自动遍历其下所有采集会话子目录")
+    g_batch.add_argument("--auto-merge", action="store_true",
+                         help="批量处理完成后自动合并所有数据集 (需配合 --batch 使用)")
+
+    g_ctrl = parser.add_argument_group("流程控制")
+    g_ctrl.add_argument("--start-from", type=int, choices=[1, 2, 3, 4, 5], default=1,
+                        help="从第 N 步开始执行 (跳过之前的步骤，用于断点续跑)")
+    g_ctrl.add_argument("--stop-after", type=int, choices=[1, 2, 3, 4, 5], default=5,
+                        help="执行到第 N 步后停止")
+    g_ctrl.add_argument("--debug", action="store_true",
+                        help="保留 _segments 中间产物目录 (默认流水线结束后删除)")
+    g_ctrl.add_argument("--python", default=sys.executable,
+                        help=f"Python 解释器路径 (默认: {sys.executable})")
+
+    args = parser.parse_args()
+
+    if args.auto_merge and not args.batch:
+        print("错误: --auto-merge 需要配合 --batch 使用", file=sys.stderr)
+        sys.exit(1)
+
+    if args.auto_merge and args.stop_after < 5:
+        print("错误: --auto-merge 需要流水线执行到第 5 步 (生成 meta/)，"
+              f"但 --stop-after 设为 {args.stop_after}", file=sys.stderr)
+        sys.exit(1)
+
+    if args.batch:
+        run_batch(args)
+    else:
+        data_dir = Path(args.data_dir).resolve()
+        output_dir = Path(args.output_dir).resolve()
+        run_single(args, data_dir, output_dir)
 
 
 if __name__ == "__main__":

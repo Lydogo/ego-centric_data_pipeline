@@ -30,26 +30,34 @@ python run_pipeline.py <data_dir> <output_dir> [选项]
 ### 常用示例
 
 ```bash
-# 基本运行
-# 使用 hand 模式（保留指尖关键点，不做夹爪映射）
-python run_pipeline.py ./raw_data ./output --skip-idle --mode hand
-# 使用 gripper 模式
-python run_pipeline.py ./raw_data ./output --skip-idle --mode gripper
+# 单个会话 —— hand 模式
+python run_pipeline.py ./raw_data/session_001 ./output --skip-idle --mode hand
+
+# 单个会话 —— gripper 模式
+python run_pipeline.py ./raw_data/session_001 ./output --skip-idle --mode gripper
+
+# 批量处理：自动遍历父目录下所有采集会话子目录
+python run_pipeline.py ./raw_data ./output --batch --skip-idle --mode hand
+
+# 批量处理 + 自动合并为一个数据集
+python run_pipeline.py ./raw_data ./output --batch --auto-merge --skip-idle --mode hand
 
 # 跳过 Idle/Inspect 片段，强制 30fps 时间戳
-python run_pipeline.py ./raw_data ./output --skip-idle --skip-inspect --force-fps 30
+python run_pipeline.py ./raw_data/session_001 ./output --skip-idle --skip-inspect --force-fps 30
 
 # 从第 3 步断点续跑
-python run_pipeline.py ./raw_data ./output --start-from 3
+python run_pipeline.py ./raw_data/session_001 ./output --start-from 3
 
 # 保留中间产物用于调试
-python run_pipeline.py ./raw_data ./output --debug
+python run_pipeline.py ./raw_data/session_001 ./output --debug
 ```
 
 ### 主要参数
 
 | 参数 | 默认值 | 说明 |
 |------|--------|------|
+| `--batch` | off | 批量模式：`data_dir` 为父目录，自动遍历所有采集会话子目录 |
+| `--auto-merge` | off | 批量处理后自动合并所有数据集（需配合 `--batch`） |
 | `--skip-idle` | off | 跳过 Idle 类型片段 |
 | `--skip-inspect` | off | 跳过 Inspect 类型片段 |
 | `--mode` | `gripper` | `gripper`（夹爪映射）/ `hand`（指尖关键点） |
@@ -62,6 +70,8 @@ python run_pipeline.py ./raw_data ./output --debug
 | `--video-codec` | `av1` | 视频编码（写入 meta） |
 
 ## 输出结构
+
+### 单个会话
 
 ```
 output_dir/
@@ -77,6 +87,24 @@ output_dir/
     ├── action/              #   episode H5 文件
     ├── video/               #   episode 视频片段
     └── action_parquets/     #   episode parquet + tasks.jsonl
+```
+
+### 批量模式 (`--batch`)
+
+```
+output_dir/
+├── session_001/             # 每个会话一个独立的 LeRobot 数据集
+│   ├── data/chunk-000/
+│   ├── videos/chunk-000/
+│   └── meta/
+├── session_002/
+│   ├── data/chunk-000/
+│   ├── videos/chunk-000/
+│   └── meta/
+└── _merged/                 # --auto-merge 时生成的合并数据集
+    ├── data/chunk-000/
+    ├── videos/chunk-000/
+    └── meta/
 ```
 
 ## 输入数据要求
