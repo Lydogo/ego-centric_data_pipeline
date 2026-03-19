@@ -34,16 +34,16 @@ CHUNKS_SIZE = 1000
 
 
 def collect_videos(input_dir: Path) -> list[Path]:
-    """
-    扫描目录下的 .mp4 文件，按 sorted() 字符串顺序返回。
-
-    使用与 hdf5_to_parquet.py 相同的排序方式（sorted() 字符串排序），
-    确保视频 episode_index 与 parquet 数据保持一致。
-    """
-    return sorted(
-        f for f in input_dir.iterdir()
-        if f.is_file() and f.suffix == ".mp4"
-    )
+    """扫描目录下的 .mp4 文件，按 episode 编号数值排序返回。"""
+    import re
+    pattern = re.compile(r"episode_(\d+)\.mp4$")
+    videos: list[tuple[int, Path]] = []
+    for f in input_dir.iterdir():
+        m = pattern.match(f.name)
+        if m and f.is_file():
+            videos.append((int(m.group(1)), f))
+    videos.sort(key=lambda x: x[0])
+    return [p for _, p in videos]
 
 
 def main():
@@ -74,6 +74,10 @@ def main():
     if not videos:
         print(f"错误: 在 {input_dir} 下未找到 .mp4 文件", file=sys.stderr)
         sys.exit(1)
+
+    videos_out_dir = output_dir / "videos"
+    if videos_out_dir.is_dir():
+        shutil.rmtree(videos_out_dir)
 
     print(f"找到 {len(videos)} 个视频文件")
     print(f"视频特征名: {video_key}")

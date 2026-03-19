@@ -3,7 +3,7 @@
 Pico EgoData → LeRobot v2.1 一键处理流水线
 
 用法:
-  python run_pipeline.py /path/to/raw_data /path/to/lerobot_output
+  python run_pipeline.py /home/ljx/projects/pico_egadata_pipline/example/inputs/2026-03-18-16-55-57-PA9410MGK8110108G /home/ljx/projects/pico_egadata_pipline/example/outputs --skip-idle --mode hand
   python run_pipeline.py /path/to/raw_data /path/to/lerobot_output --skip-idle --mode hand
   python run_pipeline.py /path/to/raw_data /path/to/lerobot_output --start-from 3
 
@@ -86,9 +86,9 @@ def step1(data_dir: Path, py: str) -> None:
     ])
 
 
-def step2(data_dir: Path, py: str, *, skip_idle: bool, skip_inspect: bool) -> None:
+def step2(data_dir: Path, segments_dir: Path, py: str, *, skip_idle: bool, skip_inspect: bool) -> None:
     """2: 按标注切分 episodes"""
-    cmd = [py, str(SCRIPTS_DIR / "02_video_hdf5_segment.py"), str(data_dir)]
+    cmd = [py, str(SCRIPTS_DIR / "02_video_hdf5_segment.py"), str(data_dir), str(segments_dir)]
     if skip_idle:
         cmd.append("--skip-idle")
     if skip_inspect:
@@ -96,16 +96,19 @@ def step2(data_dir: Path, py: str, *, skip_idle: bool, skip_inspect: bool) -> No
     _run(cmd, "Step 2: 按标注切分 episodes")
 
 
-def step3(data_dir: Path, py: str, *, mode: str) -> None:
+def step3(data_dir: Path, segments_dir: Path, py: str, *, mode: str, force_fps: float | None = None) -> None:
     """3: H5 → Parquet"""
-    cmd = [py, str(SCRIPTS_DIR / "03_hdf5_to_parquet.py"), str(data_dir), "--mode", mode]
+    cmd = [py, str(SCRIPTS_DIR / "03_hdf5_to_parquet.py"), str(data_dir), str(segments_dir),
+           "--mode", mode]
+    if force_fps is not None:
+        cmd += ["--force-fps", str(force_fps)]
     _run(cmd, "Step 3: H5 → Parquet")
 
 
-def step4(data_dir: Path, output_dir: Path, py: str, *, video_key: str) -> None:
+def step4(segments_dir: Path, output_dir: Path, py: str, *, video_key: str) -> None:
     """4a: data generate  |  4b: video generate  (并行)"""
-    parquets_dir = data_dir / "processed" / "segments" / "action_parquets"
-    video_dir = data_dir / "processed" / "segments" / "video"
+    parquets_dir = segments_dir / "action_parquets"
+    video_dir = segments_dir / "video"
     _run_parallel([
         (
             [py, str(SCRIPTS_DIR / "04_lerobot_data_generate.py"),
@@ -121,7 +124,7 @@ def step4(data_dir: Path, output_dir: Path, py: str, *, video_key: str) -> None:
 
 
 def step5(
-    data_dir: Path,
+    segments_dir: Path,
     output_dir: Path,
     py: str,
     *,
@@ -131,7 +134,7 @@ def step5(
     video_pix_fmt: str,
 ) -> None:
     """5: 生成 LeRobot meta/"""
-    tasks_file = data_dir / "processed" / "segments" / "action_parquets" / "tasks.jsonl"
+    tasks_file = segments_dir / "action_parquets" / "tasks.jsonl"
     cmd = [
         py, str(SCRIPTS_DIR / "04_lerobot_meta_generate.py"),
         str(output_dir),
@@ -165,6 +168,8 @@ def main():
     g_parquet = parser.add_argument_group("Step 3 Parquet 选项")
     g_parquet.add_argument("--mode", choices=["hand", "gripper"], default="gripper",
                            help="训练数据模式 (默认: gripper)")
+    g_parquet.add_argument("--force-fps", type=float, default=None,
+                           help="强制将时间戳替换为均匀 N fps 间隔 (如 30)")
 
     g_lerobot = parser.add_argument_group("Step 4-5 LeRobot 选项")
     g_lerobot.add_argument("--video-key", default="observation.images.cam_high",
@@ -179,6 +184,8 @@ def main():
                         help="从第 N 步开始执行 (跳过之前的步骤，用于断点续跑)")
     g_ctrl.add_argument("--stop-after", type=int, choices=[1, 2, 3, 4, 5], default=5,
                         help="执行到第 N 步后停止")
+    g_ctrl.add_argument("--debug", action="store_true",
+                        help="保留 _segments 中间产物目录 (默认流水线结束后删除)")
     g_ctrl.add_argument("--python", default=sys.executable,
                         help=f"Python 解释器路径 (默认: {sys.executable})")
 
@@ -186,6 +193,7 @@ def main():
 
     data_dir = Path(args.data_dir).resolve()
     output_dir = Path(args.output_dir).resolve()
+    segments_dir = output_dir / "_segments"
     py = args.python
 
     if not data_dir.is_dir():
@@ -201,6 +209,7 @@ def main():
     print("=" * 60)
     print(f"  输入目录:  {data_dir}")
     print(f"  输出目录:  {output_dir}")
+    print(f"  中间产物:  {segments_dir}")
     print(f"  执行范围:  Step {start} → Step {stop}")
     print(f"  模式:      {args.mode}")
     print(f"  Python:    {py}")
@@ -212,22 +221,27 @@ def main():
         step1(data_dir, py)
 
     if start <= 2 <= stop:
-        step2(data_dir, py, skip_idle=args.skip_idle, skip_inspect=args.skip_inspect)
+        step2(data_dir, segments_dir, py, skip_idle=args.skip_idle, skip_inspect=args.skip_inspect)
 
     if start <= 3 <= stop:
-        step3(data_dir, py, mode=args.mode)
+        step3(data_dir, segments_dir, py, mode=args.mode, force_fps=args.force_fps)
 
     if start <= 4 <= stop:
-        step4(data_dir, output_dir, py, video_key=args.video_key)
+        step4(segments_dir, output_dir, py, video_key=args.video_key)
 
     if start <= 5 <= stop:
         step5(
-            data_dir, output_dir, py,
+            segments_dir, output_dir, py,
             robot_type=args.robot_type,
             fps=args.fps,
             video_codec=args.video_codec,
             video_pix_fmt=args.video_pix_fmt,
         )
+
+    if not args.debug and segments_dir.is_dir():
+        import shutil
+        shutil.rmtree(segments_dir)
+        print(f"\n  已清理中间产物: {segments_dir}")
 
     total_elapsed = time.time() - total_t0
     print(f"\n{'='*60}")

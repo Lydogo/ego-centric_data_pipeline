@@ -427,6 +427,7 @@ def main():
         """,
     )
     parser.add_argument("data_dir", help="数据采集文件夹 (如 example/)")
+    parser.add_argument("segments_dir", help="中间产物输出目录 (如 output/_segments)")
     parser.add_argument("--skip-idle", action="store_true", help="跳过 Idle 片段")
     parser.add_argument("--skip-inspect", action="store_true", help="跳过 Inspect 片段")
     args = parser.parse_args()
@@ -452,8 +453,8 @@ def main():
         print(f"错误: 未找到 {full_action_h5_path}", file=sys.stderr)
         sys.exit(1)
 
-    output_video_dir = os.path.join(processed_dir, "segments", "video")
-    output_action_dir = os.path.join(processed_dir, "segments", "action")
+    output_video_dir = os.path.join(args.segments_dir, "video")
+    output_action_dir = os.path.join(args.segments_dir, "action")
 
     print(f"片段标注: {json_path}")
     print(f"输入视频: {full_video_path}")

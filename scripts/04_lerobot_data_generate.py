@@ -61,6 +61,10 @@ def main():
         print(f"错误: 在 {input_dir} 下未找到 episode_*.parquet 文件", file=sys.stderr)
         sys.exit(1)
 
+    data_dir = output_dir / "data"
+    if data_dir.is_dir():
+        shutil.rmtree(data_dir)
+
     print(f"找到 {len(parquets)} 个 parquet 文件")
 
     for new_idx, (orig_idx, src_path) in enumerate(parquets):

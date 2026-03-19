@@ -3,6 +3,8 @@
 
 # 但保留以下内容
 !.gitignore
+!README.md
+!requirements.txt
 !run_pipeline.py
 !scripts/
 !scripts/*.py

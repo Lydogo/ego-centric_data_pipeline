@@ -680,6 +680,7 @@ def build_single_file_parquet_data(
         global_frame_start_index: int,
         task_index: int,
         episode_index: int,
+        force_fps: float | None = None,
         left_wrist_joint_id: int | Sequence[int] = 1,
         right_wrist_joint_id: int | Sequence[int] = 1,
         left_fingertips_joint_ids: Sequence[int] | None = None,
@@ -697,11 +698,15 @@ def build_single_file_parquet_data(
     `global_frame_start_index` 会作为当前 episode parquet 中 `index` 字段的起点，
     并在该文件内部按帧顺序连续递增。
     `episode_index` / `global_frame_start_index` / `task_index` 均要求由外层显式维护并传入。
+    `force_fps` 不为 None 时，将时间戳替换为均匀的 1/fps 间隔序列。
     """
     if global_frame_start_index < 0:
         raise ValueError("global_frame_start_index 不能为负数")
 
     buffer = load_tracking_pose_h5_to_buffer(file_path=file_path)
+
+    if force_fps is not None:
+        buffer.timestamps = np.arange(buffer.num_frames, dtype=np.float64) / force_fps
 
     if mode == "hand":
         return build_eef_hand_training_data(
@@ -759,6 +764,7 @@ def convert_single_h5_to_parquet(
         global_frame_start_index: int,
         task_index: int,
         episode_index: int,
+        force_fps: float | None = None,
         left_wrist_joint_id: int | Sequence[int] = 1,
         right_wrist_joint_id: int | Sequence[int] = 1,
         left_fingertips_joint_ids: Sequence[int] | None = None,
@@ -781,6 +787,7 @@ def convert_single_h5_to_parquet(
         global_frame_start_index=global_frame_start_index,
         task_index=task_index,
         episode_index=episode_index,
+        force_fps=force_fps,
         left_wrist_joint_id=left_wrist_joint_id,
         right_wrist_joint_id=right_wrist_joint_id,
         left_fingertips_joint_ids=left_fingertips_joint_ids,
@@ -822,22 +829,26 @@ def main():
         """,
     )
     parser.add_argument("data_dir", help="数据采集文件夹 (如 example/)")
+    parser.add_argument("segments_dir", help="中间产物目录 (如 output/_segments)")
     parser.add_argument("--mode", choices=["hand", "gripper"], default="gripper", help="训练数据模式 (默认: gripper)")
+    parser.add_argument("--force-fps", type=float, default=None,
+                        help="强制将时间戳替换为均匀 N fps 间隔 (如 30)")
     args = parser.parse_args()
 
-    action_h5s_path = os.path.join(args.data_dir, "processed", "segments", "action")
-    output_path = os.path.join(args.data_dir, "processed", "segments", "action_parquets")
+    action_h5s_path = os.path.join(args.segments_dir, "action")
+    output_path = os.path.join(args.segments_dir, "action_parquets")
 
     if not os.path.isdir(action_h5s_path):
         print(f"错误: 动作 H5 目录不存在: {action_h5s_path}", file=sys.stderr)
         sys.exit(1)
 
+    import shutil
+    if os.path.isdir(output_path):
+        shutil.rmtree(output_path)
     os.makedirs(output_path, exist_ok=True)
 
+    task_registry = TaskRegistry()
     tasks_file = os.path.join(output_path, "tasks.jsonl")
-    task_registry = TaskRegistry.load(tasks_file)
-    if len(task_registry):
-        print(f"从 {tasks_file} 加载了 {len(task_registry)} 个已有任务")
 
     print(f"输入目录: {action_h5s_path}")
     print(f"输出目录: {output_path}")
@@ -846,9 +857,11 @@ def main():
     episode_index = 0
     mode: Literal["hand", "gripper"] = args.mode
 
+    import re
+    _ep_num = re.compile(r"episode_(\d+)\.h5$")
     h5_files = sorted(
-        f for f in os.listdir(action_h5s_path)
-        if f.endswith(".h5")
+        (f for f in os.listdir(action_h5s_path) if f.endswith(".h5")),
+        key=lambda f: int(_ep_num.search(f).group(1)),
     )
 
     if not h5_files:
@@ -871,6 +884,7 @@ def main():
             global_frame_start_index=global_frame_start_index,
             task_index=task_index,
             episode_index=episode_index,
+            force_fps=args.force_fps,
         )
 
         global_frame_start_index += training_data.num_frames
