@@ -102,6 +102,10 @@ def locate_parquet(dataset_dir: Path, episode_index: int, chunk_size: int) -> Pa
     return None
 
 
+def _path_exists_or_is_symlink(p: Path) -> bool:
+    return p.exists() or p.is_symlink()
+
+
 def locate_video(dataset_dir: Path, video_key: str, episode_index: int, chunk_size: int) -> Path | None:
     # Some datasets store dir name as "observation.images.cam_high",
     # others as "cam_high". Support both.
@@ -113,7 +117,7 @@ def locate_video(dataset_dir: Path, video_key: str, episode_index: int, chunk_si
     guessed_chunk = episode_index // chunk_size
     for cam_dir_name in candidates:
         guessed = dataset_dir / "videos" / f"chunk-{guessed_chunk:03d}" / cam_dir_name / f"episode_{episode_index:06d}.mp4"
-        if guessed.exists():
+        if _path_exists_or_is_symlink(guessed):
             return guessed
 
     # Fallback: scan all chunks for either naming style.
@@ -351,9 +355,21 @@ def main() -> None:
                 dst_video_dir.mkdir(parents=True, exist_ok=True)
                 dst_video = dst_video_dir / f"episode_{new_idx:06d}.mp4"
                 if copy_videos:
-                    shutil.copy2(src_video, dst_video)
+                    if src_video.is_symlink():
+                        real = src_video.resolve()
+                        if real.exists():
+                            shutil.copy2(real, dst_video)
+                        else:
+                            link_target = os.readlink(src_video)
+                            os.symlink(link_target, dst_video)
+                    else:
+                        shutil.copy2(src_video, dst_video)
                 else:
-                    os.symlink(src_video, dst_video)
+                    if src_video.is_symlink():
+                        link_target = os.readlink(src_video)
+                        os.symlink(link_target, dst_video)
+                    else:
+                        os.symlink(src_video, dst_video)
                 total_videos_written += 1
 
             new_ep = copy.deepcopy(ep)

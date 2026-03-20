@@ -4,16 +4,16 @@ Pico EgoData → LeRobot v2.1 一键处理流水线
 
 用法:
   # 单个会话
-  python run_pipeline.py /path/to/session_dir /path/to/output --skip-idle --mode hand
+  python run_pipeline.py /path/to/session_dir /path/to/output --camera-params /path/to/camera_params.json --skip-idle --mode hand
 
   # 批量处理：自动遍历父目录下的所有子文件夹
-  python run_pipeline.py /path/to/parent_dir /path/to/output --batch --skip-idle --mode hand
+  python run_pipeline.py /path/to/parent_dir /path/to/output --camera-params /path/to/camera_params.json --batch --skip-idle --mode hand
 
   # 批量处理 + 自动合并为一个数据集
-  python run_pipeline.py /path/to/parent_dir /path/to/output --batch --auto-merge --skip-idle --mode hand
+  python run_pipeline.py /path/to/parent_dir /path/to/output --camera-params /path/to/camera_params.json --batch --auto-merge --skip-idle --mode hand
 
   # 断点续跑
-  python run_pipeline.py /path/to/raw_data /path/to/output --start-from 3
+  python run_pipeline.py /path/to/raw_data /path/to/output --camera-params /path/to/camera_params.json --start-from 3
 
 流水线步骤:
   1. tracking TXT → HDF5  &  视频去畸变  (可并行)
@@ -80,23 +80,28 @@ def _run_parallel(tasks: list[tuple[list[str], str]]) -> None:
         print(f"\n✓ {label}  ({elapsed:.1f}s)")
 
 
-def step1(data_dir: Path, py: str) -> None:
+def step1(data_dir: Path, middle_dir: Path, py: str, *, camera_params: str) -> None:
     """1a: trackingData → HDF5  |  1b: 视频去畸变  (并行)"""
+    middle_dir.mkdir(parents=True, exist_ok=True)
     _run_parallel([
         (
-            [py, str(SCRIPTS_DIR / "01_trackingdata_to_hdf5.py"), str(data_dir)],
+            [py, str(SCRIPTS_DIR / "01_trackingdata_to_hdf5.py"), str(data_dir),
+             "-o", str(middle_dir)],
             "Step 1a: TrackingData → HDF5",
         ),
         (
-            [py, str(SCRIPTS_DIR / "01_video_undistort.py"), str(data_dir)],
+            [py, str(SCRIPTS_DIR / "01_video_undistort.py"), str(data_dir),
+             "--camera-params", camera_params,
+             "-o", str(middle_dir / "Undistorted_CameraRecord.mp4")],
             "Step 1b: 视频去畸变",
         ),
     ])
 
 
-def step2(data_dir: Path, segments_dir: Path, py: str, *, skip_idle: bool, skip_inspect: bool) -> None:
+def step2(data_dir: Path, segments_dir: Path, middle_dir: Path, py: str, *, skip_idle: bool, skip_inspect: bool) -> None:
     """2: 按标注切分 episodes"""
-    cmd = [py, str(SCRIPTS_DIR / "02_video_hdf5_segment.py"), str(data_dir), str(segments_dir)]
+    cmd = [py, str(SCRIPTS_DIR / "02_video_hdf5_segment.py"), str(data_dir), str(segments_dir),
+           "--middle-dir", str(middle_dir)]
     if skip_idle:
         cmd.append("--skip-idle")
     if skip_inspect:
@@ -160,7 +165,6 @@ def _is_raw_data_dir(path: Path) -> bool:
     indicators = (
         list(path.glob("CameraRecord*.mp4"))
         + list(path.glob("trackingData_*.txt"))
-        + list(path.glob("camera_params.json"))
     )
     return len(indicators) > 0
 
@@ -177,6 +181,7 @@ def _discover_session_dirs(parent: Path) -> list[Path]:
 def run_single(args, data_dir: Path, output_dir: Path) -> None:
     """对单个采集会话目录执行流水线。"""
     segments_dir = output_dir / "_segments"
+    middle_dir = output_dir / "_middle"
     py = args.python
 
     if not data_dir.is_dir():
@@ -192,19 +197,21 @@ def run_single(args, data_dir: Path, output_dir: Path) -> None:
     print("=" * 60)
     print(f"  输入目录:  {data_dir}")
     print(f"  输出目录:  {output_dir}")
-    print(f"  中间产物:  {segments_dir}")
+    print(f"  中间产物:  {middle_dir} / {segments_dir}")
     print(f"  执行范围:  Step {start} → Step {stop}")
     print(f"  模式:      {args.mode}")
+    print(f"  相机参数:  {args.camera_params}")
     print(f"  Python:    {py}")
     print("=" * 60)
 
     total_t0 = time.time()
 
     if start <= 1 <= stop:
-        step1(data_dir, py)
+        step1(data_dir, middle_dir, py, camera_params=args.camera_params)
 
     if start <= 2 <= stop:
-        step2(data_dir, segments_dir, py, skip_idle=args.skip_idle, skip_inspect=args.skip_inspect)
+        step2(data_dir, segments_dir, middle_dir, py,
+              skip_idle=args.skip_idle, skip_inspect=args.skip_inspect)
 
     if start <= 3 <= stop:
         step3(data_dir, segments_dir, py, mode=args.mode, force_fps=args.force_fps)
@@ -221,10 +228,12 @@ def run_single(args, data_dir: Path, output_dir: Path) -> None:
             video_pix_fmt=args.video_pix_fmt,
         )
 
-    if not args.debug and segments_dir.is_dir():
+    if not args.debug:
         import shutil
-        shutil.rmtree(segments_dir)
-        print(f"\n  已清理中间产物: {segments_dir}")
+        for tmp_dir in (middle_dir, segments_dir):
+            if tmp_dir.is_dir():
+                shutil.rmtree(tmp_dir)
+                print(f"\n  已清理中间产物: {tmp_dir}")
 
     total_elapsed = time.time() - total_t0
     print(f"\n{'='*60}")
@@ -246,7 +255,7 @@ def run_batch(args) -> None:
     sessions = _discover_session_dirs(parent_dir)
     if not sessions:
         print(f"错误: 在 {parent_dir} 下未找到任何有效的采集会话目录", file=sys.stderr)
-        print("  (有效目录应包含 CameraRecord*.mp4 / trackingData_*.txt / camera_params.json)",
+        print("  (有效目录应包含 CameraRecord*.mp4 / trackingData_*.txt)",
               file=sys.stderr)
         sys.exit(1)
 
@@ -340,18 +349,20 @@ def main():
         epilog="""
 示例:
   # 单个会话
-  %(prog)s /data/session_001 /output/lerobot_dataset --skip-idle --mode hand
+  %(prog)s /data/session_001 /output/lerobot_dataset --camera-params /path/to/camera_params.json --skip-idle --mode hand
 
   # 批量处理父目录下的所有会话
-  %(prog)s /data/parent_dir /output/lerobot_output --batch --skip-idle --mode hand
+  %(prog)s /data/parent_dir /output/lerobot_output --camera-params /path/to/camera_params.json --batch --skip-idle --mode hand
 
   # 批量处理 + 自动合并
-  %(prog)s /data/parent_dir /output/lerobot_output --batch --auto-merge --skip-idle --mode hand
+  %(prog)s /data/parent_dir /output/lerobot_output --camera-params /path/to/camera_params.json --batch --auto-merge --skip-idle --mode hand
         """,
     )
     parser.add_argument("data_dir", type=str,
                         help="原始数据目录: 单个会话目录 或 --batch 时为包含多个会话的父目录")
     parser.add_argument("output_dir", type=str, help="LeRobot 数据集输出目录")
+    parser.add_argument("--camera-params", type=str, required=True,
+                        help="camera_params.json 文件路径，或包含该文件的目录路径")
 
     g_seg = parser.add_argument_group("Step 2 切分选项")
     g_seg.add_argument("--skip-idle", action="store_true", help="跳过 Idle 类型片段")
@@ -383,11 +394,23 @@ def main():
     g_ctrl.add_argument("--stop-after", type=int, choices=[1, 2, 3, 4, 5], default=5,
                         help="执行到第 N 步后停止")
     g_ctrl.add_argument("--debug", action="store_true",
-                        help="保留 _segments 中间产物目录 (默认流水线结束后删除)")
+                        help="保留 _middle 和 _segments 中间产物目录 (默认流水线结束后删除)")
     g_ctrl.add_argument("--python", default=sys.executable,
                         help=f"Python 解释器路径 (默认: {sys.executable})")
 
     args = parser.parse_args()
+
+    # --camera-params 支持传入目录，自动查找 camera_params*.json
+    cp = Path(args.camera_params).resolve()
+    if cp.is_dir():
+        matches = sorted(cp.glob("camera_params*.json"), key=lambda p: len(p.name))
+        if not matches:
+            print(f"错误: 在 {cp} 下未找到 camera_params*.json", file=sys.stderr)
+            sys.exit(1)
+        args.camera_params = str(matches[0])
+        print(f"自动匹配相机参数: {args.camera_params}")
+    else:
+        args.camera_params = str(cp)
 
     if args.auto_merge and not args.batch:
         print("错误: --auto-merge 需要配合 --batch 使用", file=sys.stderr)

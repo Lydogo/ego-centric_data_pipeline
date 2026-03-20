@@ -428,27 +428,26 @@ def main():
     )
     parser.add_argument("data_dir", help="数据采集文件夹 (如 example/)")
     parser.add_argument("segments_dir", help="中间产物输出目录 (如 output/_segments)")
+    parser.add_argument("--middle-dir", required=True, help="Step 1 中间产物目录 (含 tracking_pose.h5 和 Undistorted*.mp4)")
     parser.add_argument("--skip-idle", action="store_true", help="跳过 Idle 片段")
     parser.add_argument("--skip-inspect", action="store_true", help="跳过 Inspect 片段")
     args = parser.parse_args()
 
     import sys
-    processed_dir = os.path.join(args.data_dir, "processed")
-    if not os.path.isdir(processed_dir):
-        print(f"错误: processed 目录不存在: {processed_dir}", file=sys.stderr)
-        sys.exit(1)
+    data_dir = os.path.abspath(args.data_dir)
+    middle_dir = os.path.abspath(args.middle_dir)
 
-    json_path = _find_file(processed_dir, "Right_CameraRecord", ".json")
+    json_path = _find_file(data_dir, "Right_CameraRecord", ".json")
     if json_path is None:
-        print(f"错误: 在 {processed_dir} 下未找到 Right_CameraRecord*.json", file=sys.stderr)
+        print(f"错误: 在 {data_dir} 下未找到 Right_CameraRecord*.json", file=sys.stderr)
         sys.exit(1)
 
-    full_video_path = _find_file(processed_dir, "Undistorted", ".mp4")
+    full_video_path = _find_file(middle_dir, "Undistorted", ".mp4")
     if full_video_path is None:
-        print(f"错误: 在 {processed_dir} 下未找到 Undistorted*.mp4", file=sys.stderr)
+        print(f"错误: 在 {middle_dir} 下未找到 Undistorted*.mp4", file=sys.stderr)
         sys.exit(1)
 
-    full_action_h5_path = os.path.join(processed_dir, "tracking_pose.h5")
+    full_action_h5_path = os.path.join(middle_dir, "tracking_pose.h5")
     if not os.path.isfile(full_action_h5_path):
         print(f"错误: 未找到 {full_action_h5_path}", file=sys.stderr)
         sys.exit(1)

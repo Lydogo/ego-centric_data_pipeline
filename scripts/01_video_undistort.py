@@ -6,12 +6,12 @@ Pico 鱼眼视频去畸变 - 独立脚本
 依赖: pip install opencv-python numpy
 
 用法:
-  python 01_video_undistort.py <data_dir>
-  python 01_video_undistort.py <data_dir> --eye right --scale 0.8
-  python 01_video_undistort.py <data_dir> -o custom_output.mp4
+  python 01_video_undistort.py <data_dir> --camera-params /path/to/camera_params.json
+  python 01_video_undistort.py <data_dir> --camera-params /path/to/camera_params.json --eye right --scale 0.8
+  python 01_video_undistort.py <data_dir> --camera-params /path/to/camera_params.json -o custom_output.mp4
 
-脚本会自动在 <data_dir> 下查找 CameraRecord*.mp4 视频和 camera_params.json 内参，
-输出默认放到 <data_dir>/processed/ 下。
+脚本会自动在 <data_dir> 下查找 CameraRecord*.mp4 视频（取文件名最短的匹配），
+相机内参通过 --camera-params 指定路径，输出默认放到 <data_dir>/processed/ 下。
 """
 
 import cv2
@@ -27,9 +27,11 @@ CAMERA_PARAMS_FILENAME = "camera_params.json"
 
 
 def find_camera_video(data_dir: str) -> str | None:
-    """在数据目录下查找 CameraRecord*.mp4 文件。"""
-    matches = sorted(glob.glob(os.path.join(data_dir, "CameraRecord*.mp4")))
-    return matches[0] if matches else None
+    """在数据目录下查找 CameraRecord*.mp4 文件，取文件名最短的那个（排除 _undistorted 等后缀变体）。"""
+    matches = glob.glob(os.path.join(data_dir, "CameraRecord*.mp4"))
+    if not matches:
+        return None
+    return min(matches, key=len)
 
 
 def load_camera_params(path: str) -> dict:
@@ -213,14 +215,15 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 示例:
-  %(prog)s example/                           # 自动查找视频和内参，输出到 example/processed/
-  %(prog)s example/ --eye right               # 处理右眼
-  %(prog)s example/ --scale 0.7               # 缩小焦距(更广视野)
-  %(prog)s example/ -o custom_output.mp4      # 指定输出路径
+  %(prog)s example/ --camera-params params.json          # 自动查找视频，输出到 example/processed/
+  %(prog)s example/ --camera-params params.json --eye right  # 处理右眼
+  %(prog)s example/ --camera-params params.json --scale 0.7  # 缩小焦距(更广视野)
+  %(prog)s example/ --camera-params params.json -o out.mp4   # 指定输出路径
         """,
     )
-    parser.add_argument("data_dir", help="数据采集文件夹 (含 CameraRecord*.mp4 和 camera_params.json)")
+    parser.add_argument("data_dir", help="数据采集文件夹 (含 CameraRecord*.mp4)")
     parser.add_argument("-o", "--output", help="输出视频路径 (默认: <data_dir>/processed/Undistorted_CameraRecord.mp4)")
+    parser.add_argument("--camera-params", required=True, help="camera_params.json 文件路径，或包含该文件的目录路径")
     parser.add_argument("--eye", choices=["left", "right"], default="right", help="选择左/右眼 (默认: right)")
     parser.add_argument("--scale", type=float, default=1.0, help="焦距缩放比例 (默认: 1.0)")
     args = parser.parse_args()
@@ -235,7 +238,13 @@ def main():
         print(f"错误: 在 {data_dir} 下未找到 CameraRecord*.mp4 文件", file=sys.stderr)
         sys.exit(1)
 
-    params_path = os.path.join(data_dir, CAMERA_PARAMS_FILENAME)
+    params_path = os.path.abspath(args.camera_params)
+    if os.path.isdir(params_path):
+        matches = glob.glob(os.path.join(params_path, "camera_params*.json"))
+        if not matches:
+            print(f"错误: 在 {params_path} 下未找到 camera_params*.json", file=sys.stderr)
+            sys.exit(1)
+        params_path = min(matches, key=len)
     if not os.path.isfile(params_path):
         print(f"错误: 未找到内参文件: {params_path}", file=sys.stderr)
         sys.exit(1)

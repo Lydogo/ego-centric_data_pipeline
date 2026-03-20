@@ -398,6 +398,10 @@ def _compute_hand_mean_curvature(
 
 def _otsu_threshold(values: np.ndarray, n_bins: int = 256) -> float:
     """基于直方图的 Otsu 二值化阈值，用于分离"张开"与"闭合"两个分布。"""
+    val_range = float(np.ptp(values))
+    if val_range < 1e-12 or values.size < 2:
+        return float(np.median(values))
+    n_bins = min(n_bins, max(int(values.size / 2), 2))
     hist, bin_edges = np.histogram(values, bins=n_bins)
     bin_centers = 0.5 * (bin_edges[:-1] + bin_edges[1:])
 
