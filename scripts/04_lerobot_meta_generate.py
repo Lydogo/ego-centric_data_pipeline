@@ -571,8 +571,8 @@ def generate_info(
         }
 
     # 数据集帧率：优先从视频自动探测，CLI --fps 仅作为 fallback
-    actual_fps = int(detected_fps) if detected_fps is not None else fps
-    if detected_fps is not None and int(detected_fps) != fps:
+    actual_fps = round(detected_fps) if detected_fps is not None else fps
+    if detected_fps is not None and round(detected_fps) != fps:
         print(f"  注意: 从视频探测到帧率 {detected_fps}，覆盖 CLI 指定的 --fps {fps}")
 
     # --- 组装 ---
