@@ -232,6 +232,8 @@ def clip_video_by_indices(
         output_file: str,
         start_index: int,
         end_index: int,
+        *,
+        target_fps: float | None = None,
     ) -> None:
     """
         Args:
@@ -239,6 +241,8 @@ def clip_video_by_indices(
             output_file: 输出视频文件路径
             start_index: 剪辑视频开始帧索引
             end_index: 剪辑视频结束帧索引
+            target_fps: 目标帧率。指定时将 PTS 按目标帧率重置并消除 B 帧，
+                         实现帧率变速（总帧数不变，时长按比例缩短）。
         Returns:
             None
         使用 ffmpeg ，根据片段定位精确时间戳剪辑视频
@@ -246,15 +250,16 @@ def clip_video_by_indices(
     os.makedirs(os.path.dirname(output_file), exist_ok=True)
     if end_index <= start_index:
         raise ValueError(f"empty clip for start_index {start_index} and end_index {end_index}")
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-i", input_file,
-        "-vf", f"select='between(n\\,{start_index}\\,{end_index - 1})',setpts=N/FRAME_RATE/TB",
-        "-an",
-        "-c:v", "libx264",
-        output_file,
-    ]
+
+    select_expr = f"select='between(n\\,{start_index}\\,{end_index - 1})'"
+    if target_fps is not None:
+        vf = f"{select_expr},setpts=N/{target_fps}/TB"
+        codec_args = ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "18", "-bf", "0"]
+    else:
+        vf = f"{select_expr},setpts=N/FRAME_RATE/TB"
+        codec_args = ["-c:v", "libx264"]
+
+    cmd = ["ffmpeg", "-y", "-i", input_file, "-vf", vf, "-an", *codec_args, output_file]
     subprocess.run(cmd, check=True)
 
 def clip_action_by_indices(
@@ -333,6 +338,7 @@ def run_segment_pipeline(
     *,
     skip_idle: bool = False,
     skip_inspect: bool = False,
+    target_fps: float | None = None,
 ) -> None:
     """
         Args:
@@ -343,6 +349,7 @@ def run_segment_pipeline(
             output_action_dir: 输出动作 H5 目录
             skip_idle: 是否跳过 Idle 片段
             skip_inspect: 是否跳过 Inspect 片段
+            target_fps: 目标帧率。当源视频帧率低于此值时，在切分时一并完成帧率转换。
         Returns:
             None
     """
@@ -363,6 +370,13 @@ def run_segment_pipeline(
     full_video_meta = load_full_video_meta(full_video_path) # 大约花费 3s
     full_action_h5_buffer = load_full_action_h5(full_action_h5_path)
 
+    effective_target_fps: float | None = None
+    if target_fps is not None and full_video_meta.fps < target_fps - 0.5:
+        effective_target_fps = target_fps
+        print(f"帧率转换: {full_video_meta.fps:.2f}fps → {target_fps:.0f}fps (切分时一并完成, ultrafast 重编码, 消除 B 帧)")
+    elif target_fps is not None:
+        print(f"无需帧率转换 (源帧率 {full_video_meta.fps:.2f}, 目标 {target_fps:.0f}fps)")
+
     for seg in segs:
         # 获取剪辑视频的开始和结束帧索引
         video_start_index, video_end_index = locate_clip_video_frame_range(seg, full_video_meta)
@@ -373,6 +387,7 @@ def run_segment_pipeline(
             output_file=os.path.join(output_video_dir, f"episode_{seg.id}.mp4"),
             start_index=video_start_index,
             end_index=video_end_index,
+            target_fps=effective_target_fps,
         )
         print(f"clipped video {seg.id} from {video_start_index} to {video_end_index}")
 
@@ -431,6 +446,8 @@ def main():
     parser.add_argument("--middle-dir", required=True, help="Step 1 中间产物目录 (含 tracking_pose.h5 和 Undistorted*.mp4)")
     parser.add_argument("--skip-idle", action="store_true", help="跳过 Idle 片段")
     parser.add_argument("--skip-inspect", action="store_true", help="跳过 Inspect 片段")
+    parser.add_argument("--target-fps", type=float, default=None,
+                        help="目标帧率: 低于此帧率的视频将在切分时一并完成帧率转换 (总帧数不变, 时长按比例缩短)")
     args = parser.parse_args()
 
     import sys
@@ -470,6 +487,7 @@ def main():
         output_action_dir=output_action_dir,
         skip_idle=args.skip_idle,
         skip_inspect=args.skip_inspect,
+        target_fps=args.target_fps,
     )
     print(f"总耗时: {time.time() - start_time:.2f} 秒")
 

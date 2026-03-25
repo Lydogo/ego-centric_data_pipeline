@@ -12,9 +12,6 @@ Pico EgoData → LeRobot v2.1 一键处理流水线
   # 批量处理 + 自动合并为一个数据集
   python run_pipeline.py /path/to/parent_dir /path/to/output --camera-params /path/to/camera_params.json --batch --auto-merge --skip-idle --mode hand
 
-  # 断点续跑
-  python run_pipeline.py /path/to/raw_data /path/to/output --camera-params /path/to/camera_params.json --start-from 3
-
 流水线步骤:
   1. tracking TXT → HDF5  &  视频去畸变  (可并行)
   2. 按标注切分 → episode 视频 + 动作 H5
@@ -28,18 +25,9 @@ import os
 import subprocess
 import sys
 import time
-from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
 SCRIPTS_DIR = Path(__file__).resolve().parent / "scripts"
-
-STEPS = {
-    1: "Tracking→HDF5 & 视频去畸变",
-    2: "按标注切分 episodes",
-    3: "H5→Parquet",
-    4: "整理 LeRobot data/ & videos/",
-    5: "生成 LeRobot meta/",
-}
 
 
 def _run(cmd: list[str], step_label: str) -> None:
@@ -98,7 +86,7 @@ def step1(data_dir: Path, middle_dir: Path, py: str, *, camera_params: str) -> N
     ])
 
 
-def step2(data_dir: Path, segments_dir: Path, middle_dir: Path, py: str, *, skip_idle: bool, skip_inspect: bool) -> None:
+def step2(data_dir: Path, segments_dir: Path, middle_dir: Path, py: str, *, skip_idle: bool, skip_inspect: bool, target_fps: float | None = None) -> None:
     """2: 按标注切分 episodes"""
     cmd = [py, str(SCRIPTS_DIR / "02_video_hdf5_segment.py"), str(data_dir), str(segments_dir),
            "--middle-dir", str(middle_dir)]
@@ -106,6 +94,8 @@ def step2(data_dir: Path, segments_dir: Path, middle_dir: Path, py: str, *, skip
         cmd.append("--skip-idle")
     if skip_inspect:
         cmd.append("--skip-inspect")
+    if target_fps is not None:
+        cmd += ["--target-fps", str(target_fps)]
     _run(cmd, "Step 2: 按标注切分 episodes")
 
 
@@ -122,6 +112,10 @@ def step4(segments_dir: Path, output_dir: Path, py: str, *, video_key: str) -> N
     """4a: data generate  |  4b: video generate  (并行)"""
     parquets_dir = segments_dir / "action_parquets"
     video_dir = segments_dir / "video"
+    video_cmd = [
+        py, str(SCRIPTS_DIR / "04_lerobot_video_generate.py"),
+        str(video_dir), str(output_dir), "--video-key", video_key,
+    ]
     _run_parallel([
         (
             [py, str(SCRIPTS_DIR / "04_lerobot_data_generate.py"),
@@ -129,8 +123,7 @@ def step4(segments_dir: Path, output_dir: Path, py: str, *, video_key: str) -> N
             "Step 4a: 整理 LeRobot data/",
         ),
         (
-            [py, str(SCRIPTS_DIR / "04_lerobot_video_generate.py"),
-             str(video_dir), str(output_dir), "--video-key", video_key],
+            video_cmd,
             "Step 4b: 整理 LeRobot videos/",
         ),
     ])
@@ -189,44 +182,37 @@ def run_single(args, data_dir: Path, output_dir: Path) -> None:
         sys.exit(1)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    start = args.start_from
-    stop = args.stop_after
-
     print("=" * 60)
     print("  Pico EgoData → LeRobot v2.1 Pipeline")
     print("=" * 60)
     print(f"  输入目录:  {data_dir}")
     print(f"  输出目录:  {output_dir}")
     print(f"  中间产物:  {middle_dir} / {segments_dir}")
-    print(f"  执行范围:  Step {start} → Step {stop}")
     print(f"  模式:      {args.mode}")
+    print(f"  帧率:      {args.fps}")
     print(f"  相机参数:  {args.camera_params}")
     print(f"  Python:    {py}")
     print("=" * 60)
 
     total_t0 = time.time()
 
-    if start <= 1 <= stop:
-        step1(data_dir, middle_dir, py, camera_params=args.camera_params)
+    step1(data_dir, middle_dir, py, camera_params=args.camera_params)
 
-    if start <= 2 <= stop:
-        step2(data_dir, segments_dir, middle_dir, py,
-              skip_idle=args.skip_idle, skip_inspect=args.skip_inspect)
+    step2(data_dir, segments_dir, middle_dir, py,
+          skip_idle=args.skip_idle, skip_inspect=args.skip_inspect,
+          target_fps=args.fps)
 
-    if start <= 3 <= stop:
-        step3(data_dir, segments_dir, py, mode=args.mode, force_fps=args.force_fps)
+    step3(data_dir, segments_dir, py, mode=args.mode, force_fps=args.fps)
 
-    if start <= 4 <= stop:
-        step4(segments_dir, output_dir, py, video_key=args.video_key)
+    step4(segments_dir, output_dir, py, video_key=args.video_key)
 
-    if start <= 5 <= stop:
-        step5(
-            segments_dir, output_dir, py,
-            robot_type=args.robot_type,
-            fps=args.fps,
-            video_codec=args.video_codec,
-            video_pix_fmt=args.video_pix_fmt,
-        )
+    step5(
+        segments_dir, output_dir, py,
+        robot_type=args.robot_type,
+        fps=args.fps,
+        video_codec=args.video_codec,
+        video_pix_fmt=args.video_pix_fmt,
+    )
 
     if not args.debug:
         import shutil
@@ -364,23 +350,20 @@ def main():
     parser.add_argument("--camera-params", type=str, required=True,
                         help="camera_params.json 文件路径，或包含该文件的目录路径")
 
-    g_seg = parser.add_argument_group("Step 2 切分选项")
+    g_seg = parser.add_argument_group("切分选项")
     g_seg.add_argument("--skip-idle", action="store_true", help="跳过 Idle 类型片段")
     g_seg.add_argument("--skip-inspect", action="store_true", help="跳过 Inspect 类型片段")
 
-    g_parquet = parser.add_argument_group("Step 3 Parquet 选项")
-    g_parquet.add_argument("--mode", choices=["hand", "gripper"], default="gripper",
-                           help="训练数据模式 (默认: gripper)")
-    g_parquet.add_argument("--force-fps", type=float, default=None,
-                           help="强制将时间戳替换为均匀 N fps 间隔 (如 30)")
-
-    g_lerobot = parser.add_argument_group("Step 4-5 LeRobot 选项")
-    g_lerobot.add_argument("--video-key", default="observation.images.cam_high",
-                           help="LeRobot 视频特征名 (默认: observation.images.cam_high)")
-    g_lerobot.add_argument("--robot-type", default="pico_ego", help="机器人类型 (默认: pico_ego)")
-    g_lerobot.add_argument("--fps", type=int, default=30, help="数据集帧率 (默认: 30)")
-    g_lerobot.add_argument("--video-codec", default="av1", help="视频编码 (默认: av1)")
-    g_lerobot.add_argument("--video-pix-fmt", default="yuv420p", help="视频像素格式 (默认: yuv420p)")
+    g_data = parser.add_argument_group("数据选项")
+    g_data.add_argument("--mode", choices=["hand", "gripper"], default="gripper",
+                        help="训练数据模式 (默认: gripper)")
+    g_data.add_argument("--fps", type=int, default=30,
+                        help="数据集帧率 (默认: 30): 统一 parquet 时间戳间隔、视频帧率、meta 声明")
+    g_data.add_argument("--video-key", default="observation.images.cam_high",
+                        help="LeRobot 视频特征名 (默认: observation.images.cam_high)")
+    g_data.add_argument("--robot-type", default="pico_ego", help="机器人类型 (默认: pico_ego)")
+    g_data.add_argument("--video-codec", default="av1", help="视频编码 (默认: av1)")
+    g_data.add_argument("--video-pix-fmt", default="yuv420p", help="视频像素格式 (默认: yuv420p)")
 
     g_batch = parser.add_argument_group("批量处理")
     g_batch.add_argument("--batch", action="store_true",
@@ -389,10 +372,6 @@ def main():
                          help="批量处理完成后自动合并所有数据集 (需配合 --batch 使用)")
 
     g_ctrl = parser.add_argument_group("流程控制")
-    g_ctrl.add_argument("--start-from", type=int, choices=[1, 2, 3, 4, 5], default=1,
-                        help="从第 N 步开始执行 (跳过之前的步骤，用于断点续跑)")
-    g_ctrl.add_argument("--stop-after", type=int, choices=[1, 2, 3, 4, 5], default=5,
-                        help="执行到第 N 步后停止")
     g_ctrl.add_argument("--debug", action="store_true",
                         help="保留 _middle 和 _segments 中间产物目录 (默认流水线结束后删除)")
     g_ctrl.add_argument("--python", default=sys.executable,
@@ -414,11 +393,6 @@ def main():
 
     if args.auto_merge and not args.batch:
         print("错误: --auto-merge 需要配合 --batch 使用", file=sys.stderr)
-        sys.exit(1)
-
-    if args.auto_merge and args.stop_after < 5:
-        print("错误: --auto-merge 需要流水线执行到第 5 步 (生成 meta/)，"
-              f"但 --stop-after 设为 {args.stop_after}", file=sys.stderr)
         sys.exit(1)
 
     if args.batch:
