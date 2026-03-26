@@ -255,11 +255,13 @@ def clip_video_by_indices(
     if target_fps is not None:
         vf = f"{select_expr},setpts=N/{target_fps}/TB"
         codec_args = ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "18", "-bf", "0"]
+        rate_args = ["-r", str(target_fps)]
     else:
         vf = f"{select_expr},setpts=N/FRAME_RATE/TB"
         codec_args = ["-c:v", "libx264"]
+        rate_args = []
 
-    cmd = ["ffmpeg", "-y", "-i", input_file, "-vf", vf, "-an", *codec_args, output_file]
+    cmd = ["ffmpeg", "-y", "-i", input_file, "-vf", vf, "-an", *codec_args, *rate_args, output_file]
     subprocess.run(cmd, check=True)
 
 def clip_action_by_indices(
