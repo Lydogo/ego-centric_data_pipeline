@@ -250,6 +250,11 @@ def main():
         default=None,
         help="输出路径: 可为目录 (默认: <data_dir>)",
     )
+    parser.add_argument(
+        "--tracking-file",
+        default=None,
+        help="指定 trackingData 文件路径（默认自动查找 data_dir 下的 trackingData_*.txt）",
+    )
     args = parser.parse_args()
 
     data_dir = Path(args.data_dir)
@@ -258,7 +263,8 @@ def main():
         sys.exit(1)
 
     output = args.output or str(data_dir / "processed")
-    convert(str(data_dir), output)
+    tracking = Path(args.tracking_file) if args.tracking_file else None
+    convert(str(data_dir), output, tracking_file=tracking)
 
 
 if __name__ == "__main__":

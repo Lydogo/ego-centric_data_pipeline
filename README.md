@@ -15,6 +15,7 @@ sudo apt install ffmpeg    # 需要 ffmpeg / ffprobe
 
 | 步骤 | 说明 | 脚本 |
 |:---:|------|------|
+| 0 | 修正 tracking 时间戳偏移（补偿管线延迟，默认 140ms） | `00_correct_tracking_time.py` |
 | 1 | TrackingData TXT → HDF5 & 视频去畸变（并行） | `01_trackingdata_to_hdf5.py` / `01_video_undistort.py` |
 | 2 | 按标注切分 episodes（视频 + 动作 H5，支持视频帧率转换） | `02_video_hdf5_segment.py` |
 | 3 | H5 → Parquet + tasks.jsonl | `03_hdf5_to_parquet.py` |
@@ -27,57 +28,39 @@ sudo apt install ffmpeg    # 需要 ffmpeg / ffprobe
 python run_pipeline.py <data_dir> <output_dir> [选项]
 ```
 
+脚本会递归搜索 `data_dir` 下所有采集会话目录（包含 `CameraRecord*.mp4` / `trackingData_*.txt` 的叶子目录），逐个处理并将结果输出到 `output_dir`，保留原始目录层级结构。相机参数从每个会话目录中自动查找 `camera_params*.json`，无需手动指定。
+
 ### 常用示例
 
 ```bash
-python run_pipeline.py /cpfs_infra/shared/liyiduo/ws/pico_egodata_pipeline/test_data /cpfs_infra/shared/liyiduo/ws/pico_egodata_pipeline/output --camera-params /mnt/data/camera_params/PA9410MGK8110129G --batch --skip-idle --skip-inspect --mode gripper --fps 30 --auto-merge
+python run_pipeline.py /cpfs_infra/shared/liyiduo/ws/pico_egodata_pipeline/222 /cpfs_infra/shared/liyiduo/ws/pico_egodata_pipeline/output --skip-idle --skip-inspect --mode gripper --fps 30
 ```
 
 ### 主要参数
 
 | 参数 | 默认值 | 说明 |
 |------|--------|------|
-| `--camera-params` | (必填) | 相机参数文件路径，或包含 `camera_params*.json` 的目录 |
+| `--time-offset` | `0.14` | tracking 时间戳偏移补偿（秒），补偿管线延迟 |
 | `--mode` | `gripper` | `gripper`（夹爪映射）/ `hand`（指尖关键点） |
 | `--fps` | `30` | 数据集帧率: 统一 parquet 时间戳间隔、视频帧率、meta 声明 |
 | `--skip-idle` | off | 跳过 Idle 类型片段 |
 | `--skip-inspect` | off | 跳过 Inspect 类型片段 |
-| `--batch` | off | 批量模式：`data_dir` 为父目录，自动遍历所有采集会话子目录 |
-| `--auto-merge` | off | 批量处理后自动合并所有数据集（需配合 `--batch`） |
+| `--auto-merge` | off | 处理完成后自动合并所有数据集到 `<output_dir>/_merged/` |
 | `--debug` | off | 保留中间产物目录 |
 
 ## 输出结构
 
-### 单个会话
-
 ```
-output_dir/
-├── data/chunk-000/          # LeRobot parquet 数据
-├── videos/chunk-000/        # LeRobot 视频
-├── meta/                    # LeRobot 元数据
-│   ├── info.json
-│   ├── stats.json
-│   ├── tasks.jsonl
-│   ├── episodes.jsonl
-│   └── episodes_stats.jsonl
-└── _segments/               # 中间产物（仅 --debug 时保留）
-    ├── action/              #   episode H5 文件
-    ├── video/               #   episode 视频片段
-    └── action_parquets/     #   episode parquet + tasks.jsonl
-```
-
-### 批量模式 (`--batch`)
-
-```
-output_dir/
-├── session_001/             # 每个会话一个独立的 LeRobot 数据集
+output_dir/                                              # 保留原始目录层级
+├── 2026-03-09/23/2026-03-09-14-02-00-PA9410MGK8110129G/ # 每个会话一个独立的 LeRobot 数据集
 │   ├── data/chunk-000/
 │   ├── videos/chunk-000/
 │   └── meta/
-├── session_002/
+├── 2026-03-09/23/2026-03-09-14-03-01-PA9410MGK8110129G/
 │   ├── data/chunk-000/
 │   ├── videos/chunk-000/
 │   └── meta/
+├── 2026-03-10/...
 └── _merged/                 # --auto-merge 时生成的合并数据集
     ├── data/chunk-000/
     ├── videos/chunk-000/
@@ -91,10 +74,14 @@ output_dir/
 
 ## 输入数据要求
 
+每个采集会话目录应包含：
+
 ```
-data_dir/
+session_dir/
 ├── CameraRecord_*.mp4           # 原始视频
 ├── trackingData_*.txt           # 追踪数据（JSON Lines）
-├── camera_params.json           # 相机内参 + 畸变参数
+├── camera_params*.json          # 相机内参 + 畸变参数（自动查找）
 └── *_segments_description.json  # 片段标注
 ```
+
+脚本会从顶层目录递归搜索所有满足条件的会话目录。
