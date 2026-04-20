@@ -11,6 +11,7 @@
 
 import json
 import os
+import re
 import subprocess
 from dataclasses import dataclass
 
@@ -93,56 +94,36 @@ class FullVideoMeta:
 @dataclass
 class FullActionH5Buffer:
     """
-        完整动作 H5 缓冲区
+        完整动作 H5 缓冲区（仅含左右手）
     """
-    body_positions: np.ndarray
-    body_orientations: np.ndarray
-    body_timestamps: np.ndarray
-
     left_positions: np.ndarray
     left_orientations: np.ndarray
     right_positions: np.ndarray
     right_orientations: np.ndarray
     hand_timestamps: np.ndarray
 
-    head_positions: np.ndarray
-    head_orientations: np.ndarray
-    head_timestamps: np.ndarray
-
     @property
     def timestamps(self) -> np.ndarray:
         """
             Returns:
-                np.ndarray: 时间戳序列
+                np.ndarray: 时间戳序列（与 hand_timestamps 等价）
         """
-        return self.head_timestamps
+        return self.hand_timestamps
 
 def load_full_action_h5(h5_path: str) -> FullActionH5Buffer:
     with h5py.File(h5_path, "r") as f:
-        body_positions = f["body"]["positions"][:]
-        body_orientations = f["body"]["orientations"][:]
-        body_timestamps = f["body"]["timestamps"][:]
         left_positions = f["hand"]["left_positions"][:]
         left_orientations = f["hand"]["left_orientations"][:]
         right_positions = f["hand"]["right_positions"][:]
         right_orientations = f["hand"]["right_orientations"][:]
         hand_timestamps = f["hand"]["timestamps"][:]
-        head_positions = f["head"]["positions"][:]
-        head_orientations = f["head"]["orientations"][:]
-        head_timestamps = f["head"]["timestamps"][:]
 
     return FullActionH5Buffer(
-        body_positions=body_positions,
-        body_orientations=body_orientations,
-        body_timestamps=body_timestamps,
         left_positions=left_positions,
         left_orientations=left_orientations,
         right_positions=right_positions,
         right_orientations=right_orientations,
         hand_timestamps=hand_timestamps,
-        head_positions=head_positions,
-        head_orientations=head_orientations,
-        head_timestamps=head_timestamps,
     )
 
 def load_full_video_meta(full_video_path: str) -> FullVideoMeta:
@@ -281,32 +262,18 @@ def clip_action_by_indices(
     if clip_action_indices.size == 0:
         raise ValueError("clip_action_indices is empty")
 
-    sampled_body_timestamps = input_full_action_h5_buffer.body_timestamps[clip_action_indices]
     sampled_hand_timestamps = input_full_action_h5_buffer.hand_timestamps[clip_action_indices]
-    sampled_head_timestamps = input_full_action_h5_buffer.head_timestamps[clip_action_indices]
 
     # 每个片段单独成文件时，将时间戳平移到从 0 开始。
-    sampled_body_timestamps = sampled_body_timestamps - sampled_body_timestamps[0]
     sampled_hand_timestamps = sampled_hand_timestamps - sampled_hand_timestamps[0]
-    sampled_head_timestamps = sampled_head_timestamps - sampled_head_timestamps[0]
 
     groups = {
-        "body": {
-            "positions": input_full_action_h5_buffer.body_positions[clip_action_indices],
-            "orientations": input_full_action_h5_buffer.body_orientations[clip_action_indices],
-            "timestamps": sampled_body_timestamps,
-        },
         "hand": {
             "left_positions": input_full_action_h5_buffer.left_positions[clip_action_indices],
             "left_orientations": input_full_action_h5_buffer.left_orientations[clip_action_indices],
             "right_positions": input_full_action_h5_buffer.right_positions[clip_action_indices],
             "right_orientations": input_full_action_h5_buffer.right_orientations[clip_action_indices],
             "timestamps": sampled_hand_timestamps,
-        },
-        "head": {
-            "positions": input_full_action_h5_buffer.head_positions[clip_action_indices],
-            "orientations": input_full_action_h5_buffer.head_orientations[clip_action_indices],
-            "timestamps": sampled_head_timestamps,
         },
     }
 
@@ -331,6 +298,20 @@ def insert_task_prompt_into_h5(
     with h5py.File(h5_file, "a") as f:
         f.attrs["task_prompt"] = task_prompt
 
+
+def build_quality_task_prompt(task_prompt: str, quality_level: str | None) -> str:
+    """
+    在 task prompt 最前面增加质量等级前缀：
+        quality_level: A; <original task prompt>
+
+    若原 prompt 已带该前缀（重复跑管线），会先去重后再写入，保证幂等。
+    """
+    base = str(task_prompt or "").strip()
+    base = re.sub(r"^\s*quality_level\s*:\s*[ABC]\s*;\s*", "", base, flags=re.IGNORECASE)
+    if quality_level is None:
+        return base
+    return f"quality_level: {quality_level}; {base}"
+
 def run_segment_pipeline(
     json_path: str,
     full_video_path: str,
@@ -341,6 +322,7 @@ def run_segment_pipeline(
     skip_idle: bool = False,
     skip_inspect: bool = False,
     target_fps: float | None = None,
+    quality_level: str | None = None,
 ) -> None:
     """
         Args:
@@ -417,8 +399,12 @@ def run_segment_pipeline(
         print(f"clipped action {seg.id} from {clip_action_indices[0]} to {clip_action_indices[-1]}")
 
         # 插入任务提示词
-        insert_task_prompt_into_h5(
+        task_prompt = build_quality_task_prompt(
             task_prompt=seg.action_description_en,
+            quality_level=quality_level,
+        )
+        insert_task_prompt_into_h5(
+            task_prompt=task_prompt,
             h5_file=output_action_h5,
         )
         print(f"inserted task prompt into episode_{seg.id}.h5")
@@ -450,6 +436,8 @@ def main():
     parser.add_argument("--skip-inspect", action="store_true", help="跳过 Inspect 片段")
     parser.add_argument("--target-fps", type=float, default=None,
                         help="目标帧率: 低于此帧率的视频将在切分时一并完成帧率转换 (总帧数不变, 时长按比例缩短)")
+    parser.add_argument("--quality-level", choices=["A", "B", "C"], default=None,
+                        help="质量等级前缀，写入 task_prompt 头部 (quality_level: X; ...)")
     args = parser.parse_args()
 
     import sys
@@ -490,6 +478,7 @@ def main():
         skip_idle=args.skip_idle,
         skip_inspect=args.skip_inspect,
         target_fps=args.target_fps,
+        quality_level=args.quality_level,
     )
     print(f"总耗时: {time.time() - start_time:.2f} 秒")
 

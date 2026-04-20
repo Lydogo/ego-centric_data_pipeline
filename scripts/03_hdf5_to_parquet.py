@@ -1,6 +1,6 @@
 import h5py
 from dataclasses import dataclass, replace
-from typing import Callable, Literal, Sequence
+from typing import Callable, Sequence
 
 import numpy as np
 import pandas as pd
@@ -10,8 +10,13 @@ import os
 """
 将 tracking_pose.h5 转换为 LeRobot 可用的 parquet 数据格式。
 
+输出 observation.state / action 维度（每只手 10D，双手 20D）：
+    [L_xyz(3) + L_rot6d(6) + L_grip(1)] + [R_xyz(3) + R_rot6d(6) + R_grip(1)]
+
+旋转表示沿用 Zhou et al. 2019 的 6D 表示（旋转矩阵前两列按列优先展平）。
+
 运行方式：
-    conda run -n data_env python hdf5_to_parquet_V3.py
+    python 03_hdf5_to_parquet.py <data_dir> <segments_dir> [--force-fps 30]
 """
 
 
@@ -22,17 +27,11 @@ import os
 
 @dataclass
 class TrackingPoseBuffer:
-    """缓存并组织 body/hand/head 的 7D 位姿与时间戳。"""
-
-    body_pose: np.ndarray
-    body_timestamps: np.ndarray
+    """缓存并组织左右手 26 关节的 7D 位姿与时间戳（仅 hand，无 head/body）。"""
 
     left_hand_pose: np.ndarray
     right_hand_pose: np.ndarray
     hand_timestamps: np.ndarray
-
-    head_pose: np.ndarray
-    head_timestamps: np.ndarray
 
     timestamps: np.ndarray
 
@@ -48,14 +47,6 @@ class TrackingPoseBuffer:
             self,
             left_hand_pose=self.left_hand_pose[:, joint_ids, :],
             right_hand_pose=self.right_hand_pose[:, joint_ids, :],
-        )
-
-    def select_body_keypoints(self, joint_ids: Sequence[int]) -> "TrackingPoseBuffer":
-        """按关节索引筛选 body 关键点，返回新的缓冲区副本。"""
-        joint_ids = np.asarray(joint_ids, dtype=np.int64)
-        return replace(
-            self,
-            body_pose=self.body_pose[:, joint_ids, :],
         )
 
 
@@ -179,31 +170,19 @@ def get_merged_pose(positions: np.ndarray, orientations: np.ndarray) -> np.ndarr
 
 
 def load_tracking_pose_h5_to_buffer(file_path: str) -> TrackingPoseBuffer:
-    """从 tracking_pose.h5 读取数据并构建 `TrackingPoseBuffer`。"""
+    """从 tracking_pose.h5 读取左右手数据并构建 `TrackingPoseBuffer`。"""
     with h5py.File(file_path, "r") as f:
-        body_positions = f["body"]["positions"][:]
-        body_orientations = f["body"]["orientations"][:]
-        body_timestamps = f["body"]["timestamps"][:]
-
         left_hand_positions = f["hand"]["left_positions"][:]
         left_hand_orientations = f["hand"]["left_orientations"][:]
         right_hand_positions = f["hand"]["right_positions"][:]
         right_hand_orientations = f["hand"]["right_orientations"][:]
         hand_timestamps = f["hand"]["timestamps"][:]
 
-        head_positions = f["head"]["positions"][:]
-        head_orientations = f["head"]["orientations"][:]
-        head_timestamps = f["head"]["timestamps"][:]
-
     return TrackingPoseBuffer(
-        body_pose=get_merged_pose(body_positions, body_orientations),
-        body_timestamps=body_timestamps,
         left_hand_pose=get_merged_pose(left_hand_positions, left_hand_orientations),
         right_hand_pose=get_merged_pose(right_hand_positions, right_hand_orientations),
         hand_timestamps=hand_timestamps,
-        head_pose=get_merged_pose(head_positions, head_orientations),
-        head_timestamps=head_timestamps,
-        timestamps=head_timestamps,
+        timestamps=hand_timestamps,
     )
 
 
@@ -235,24 +214,6 @@ PICO_XR_FINGER_CHAINS: dict[str, list[int]] = {
     "ring":   [16, 17, 18, 19, 20],
     "little": [21, 22, 23, 24, 25],
 }
-
-
-def _get_fingertip_joint_ids(
-        finger_chains: dict[str, list[int]] | None = None,
-    ) -> np.ndarray:
-    """
-    从手指链定义中提取每根手指末端 joint id。
-
-    默认使用 `PICO_XR_FINGER_CHAINS`，即 `[5, 10, 15, 20, 25]`。
-    这样 hand / gripper 两种模式共享同一套手部拓扑来源。
-    """
-    chains = finger_chains or PICO_XR_FINGER_CHAINS
-    fingertip_joint_ids: list[int] = []
-    for finger_name, joint_ids in chains.items():
-        if len(joint_ids) == 0:
-            raise ValueError(f"finger_chains['{finger_name}'] 不能为空")
-        fingertip_joint_ids.append(int(joint_ids[-1]))
-    return np.asarray(fingertip_joint_ids, dtype=np.int64)
 
 
 def _estimate_sample_rate(timestamps: np.ndarray) -> float:
@@ -526,6 +487,54 @@ def make_curvature_gripper_mapper(
 
 
 # ═══════════════════════════════════════════════════════════════════════════
+# 旋转表示工具
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+def quat_to_rot6d(quats: np.ndarray) -> np.ndarray:
+    """
+    将四元数 (qx, qy, qz, qw) 转换为 6D 旋转表示。
+
+    Parameters
+    ----------
+    quats : (..., 4)  最后一维为 [qx, qy, qz, qw]
+
+    Returns
+    -------
+    rot6d : (..., 6)  旋转矩阵 R 的前两列按列优先展平：
+                       [R00, R10, R20, R01, R11, R21]
+                       与 PyTorch3D / Zhou et al. 2019 (CVPR) 一致。
+
+    Notes
+    -----
+    四元数无需预先归一化时也能产出近似旋转矩阵，但推荐上游保证归一化。
+    """
+    quats = np.asarray(quats, dtype=np.float64)
+    qx, qy, qz, qw = np.moveaxis(quats, -1, 0)
+
+    R00 = 1 - 2 * (qy * qy + qz * qz)
+    R01 = 2 * (qx * qy - qz * qw)
+    R10 = 2 * (qx * qy + qz * qw)
+    R11 = 1 - 2 * (qx * qx + qz * qz)
+    R20 = 2 * (qx * qz - qy * qw)
+    R21 = 2 * (qy * qz + qx * qw)
+
+    return np.stack([R00, R10, R20, R01, R11, R21], axis=-1).astype(np.float32)
+
+
+def _wrist_xyz_rot6d(hand_pose: np.ndarray, wrist_ids: np.ndarray) -> np.ndarray:
+    """
+    从手部 7D 位姿提取指定关节(通常 wrist) 的 [xyz, 6D rotation] 拼接，
+    并按时间维度展平为 (T, K * 9)。
+    """
+    wrist = hand_pose[:, wrist_ids, :]              # (T, K, 7)
+    xyz = wrist[..., :3]                            # (T, K, 3)
+    rot6d = quat_to_rot6d(wrist[..., 3:])           # (T, K, 6)
+    combined = np.concatenate([xyz, rot6d], axis=-1)  # (T, K, 9)
+    return combined.reshape(hand_pose.shape[0], -1)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
 # 训练数据组装
 # ═══════════════════════════════════════════════════════════════════════════
 
@@ -582,8 +591,9 @@ def build_eef_gripper_training_data(
     """
     构建带手爪映射的 EEF 训练数据。
 
-    输出 observation.state 维度:
-        [left_wrist_7D, left_grip_1D, right_wrist_7D, right_grip_1D] = 16D
+    输出 observation.state 维度 (每只手 10D，双手 20D):
+        [left_xyz(3), left_rot6d(6), left_grip(1),
+         right_xyz(3), right_rot6d(6), right_grip(1)]
 
     mapper 接收完整手部位姿 (T, 26, 7)，返回 (T,) gripper_openness。
     可用 ``make_curvature_gripper_mapper()`` 创建基于曲率的映射器。
@@ -592,8 +602,8 @@ def build_eef_gripper_training_data(
     left_wrist_ids = _normalize_joint_ids(left_wrist_joint_id, name="left_wrist_joint_id")
     right_wrist_ids = _normalize_joint_ids(right_wrist_joint_id, name="right_wrist_joint_id")
 
-    left_wrist_flat = buffer.left_hand_pose[:, left_wrist_ids, :].reshape(N, -1)
-    right_wrist_flat = buffer.right_hand_pose[:, right_wrist_ids, :].reshape(N, -1)
+    left_wrist_flat = _wrist_xyz_rot6d(buffer.left_hand_pose, left_wrist_ids)
+    right_wrist_flat = _wrist_xyz_rot6d(buffer.right_hand_pose, right_wrist_ids)
 
     left_mapper = left_gripper_mapper or _default_gripper_mapper
     right_mapper = right_gripper_mapper or _default_gripper_mapper
@@ -621,74 +631,15 @@ def build_eef_gripper_training_data(
     )
 
 
-def build_eef_hand_training_data(
-        buffer: TrackingPoseBuffer,
-        *,
-        left_wrist_joint_id: int | Sequence[int],
-        right_wrist_joint_id: int | Sequence[int],
-        left_fingertips_joint_ids: Sequence[int] | None = None,
-        right_fingertips_joint_ids: Sequence[int] | None = None,
-        finger_chains: dict[str, list[int]] | None = None,
-        episode_index: int = 0,
-        start_index: int = 0,
-        task_index: int = 0,
-    ) -> ParquetData:
-    """
-    构建带原始指尖关键点的 EEF 训练数据（不做夹爪映射）。
-
-    输出 observation.state 维度:
-        [left_wrist_7D, left_fingertips_Nx7D, right_wrist_7D, right_fingertips_Nx7D]
-        例如 5 个指尖时 = 7 + 35 + 7 + 35 = 84D
-
-    gripper_openness 填 0，仅保持 TrainingData 字段完整。
-    若未显式传入 fingertips joint ids，则默认从 `finger_chains` 中提取每根手指末端 joint。
-    """
-    N = buffer.num_frames
-    left_wrist_ids = _normalize_joint_ids(left_wrist_joint_id, name="left_wrist_joint_id")
-    right_wrist_ids = _normalize_joint_ids(right_wrist_joint_id, name="right_wrist_joint_id")
-    default_ft_ids = _get_fingertip_joint_ids(finger_chains)
-    left_ft_ids = _normalize_joint_ids(
-        default_ft_ids if left_fingertips_joint_ids is None else left_fingertips_joint_ids,
-        name="left_fingertips_joint_ids",
-    )
-    right_ft_ids = _normalize_joint_ids(
-        default_ft_ids if right_fingertips_joint_ids is None else right_fingertips_joint_ids,
-        name="right_fingertips_joint_ids",
-    )
-
-    left_wrist_flat = buffer.left_hand_pose[:, left_wrist_ids, :].reshape(N, -1)
-    right_wrist_flat = buffer.right_hand_pose[:, right_wrist_ids, :].reshape(N, -1)
-    left_ft_flat = buffer.left_hand_pose[:, left_ft_ids, :].reshape(N, -1)
-    right_ft_flat = buffer.right_hand_pose[:, right_ft_ids, :].reshape(N, -1)
-
-    observation_states = np.concatenate([
-        left_wrist_flat, left_ft_flat,
-        right_wrist_flat, right_ft_flat,
-    ], axis=-1)
-
-    return _assemble_training_data(
-        buffer=buffer,
-        left_gripper_openness=np.zeros(N, dtype=np.float32),
-        right_gripper_openness=np.zeros(N, dtype=np.float32),
-        observation_states=observation_states,
-        episode_index=episode_index,
-        start_index=start_index,
-        task_index=task_index,
-    )
-
-
 def build_single_file_parquet_data(
         file_path: str,
         *,
-        mode: Literal["hand", "gripper"],
         global_frame_start_index: int,
         task_index: int,
         episode_index: int,
         force_fps: float | None = None,
         left_wrist_joint_id: int | Sequence[int] = 1,
         right_wrist_joint_id: int | Sequence[int] = 1,
-        left_fingertips_joint_ids: Sequence[int] | None = None,
-        right_fingertips_joint_ids: Sequence[int] | None = None,
         finger_chains: dict[str, list[int]] | None = None,
         left_gripper_mapper: Callable[[np.ndarray], np.ndarray] | None = None,
         right_gripper_mapper: Callable[[np.ndarray], np.ndarray] | None = None,
@@ -712,67 +663,48 @@ def build_single_file_parquet_data(
     if force_fps is not None:
         buffer.timestamps = np.arange(buffer.num_frames, dtype=np.float64) / force_fps
 
-    if mode == "hand":
-        return build_eef_hand_training_data(
-            buffer,
-            left_wrist_joint_id=left_wrist_joint_id,
-            right_wrist_joint_id=right_wrist_joint_id,
-            left_fingertips_joint_ids=left_fingertips_joint_ids,
-            right_fingertips_joint_ids=right_fingertips_joint_ids,
-            finger_chains=finger_chains,
-            episode_index=episode_index,
-            start_index=global_frame_start_index,
-            task_index=task_index,
-        )
+    if left_gripper_mapper is None or right_gripper_mapper is None:
+        if use_curvature_gripper_mapper:
+            fs_est = _estimate_sample_rate(buffer.timestamps)
+            auto_mapper = make_curvature_gripper_mapper(
+                finger_chains=finger_chains,
+                fs=fs_est,  # 不要使用默认值 30.0
+                lowpass_cutoff=5.0,
+                savgol_window=5,
+                savgol_order=3,
+                threshold=None,
+                debug=gripper_mapper_debug,
+            )
+        else:
+            auto_mapper = _default_gripper_mapper
 
-    if mode == "gripper":
-        if left_gripper_mapper is None or right_gripper_mapper is None:
-            if use_curvature_gripper_mapper:
-                fs_est = _estimate_sample_rate(buffer.timestamps)
-                auto_mapper = make_curvature_gripper_mapper(
-                    finger_chains=finger_chains,
-                    fs=fs_est,  # 不要使用默认值 30.0
-                    lowpass_cutoff=5.0,
-                    savgol_window=5,
-                    savgol_order=3,
-                    threshold=None,
-                    debug=gripper_mapper_debug,
-                )
-            else:
-                auto_mapper = _default_gripper_mapper
+        if left_gripper_mapper is None:
+            left_gripper_mapper = auto_mapper
+        if right_gripper_mapper is None:
+            right_gripper_mapper = auto_mapper
 
-            if left_gripper_mapper is None:
-                left_gripper_mapper = auto_mapper
-            if right_gripper_mapper is None:
-                right_gripper_mapper = auto_mapper
-
-        return build_eef_gripper_training_data(
-            buffer,
-            left_wrist_joint_id=left_wrist_joint_id,
-            right_wrist_joint_id=right_wrist_joint_id,
-            episode_index=episode_index,
-            start_index=global_frame_start_index,
-            task_index=task_index,
-            left_gripper_mapper=left_gripper_mapper,
-            right_gripper_mapper=right_gripper_mapper,
-        )
-
-    raise ValueError(f"不支持的 mode: {mode}，仅支持 'hand' 或 'gripper'")
+    return build_eef_gripper_training_data(
+        buffer,
+        left_wrist_joint_id=left_wrist_joint_id,
+        right_wrist_joint_id=right_wrist_joint_id,
+        episode_index=episode_index,
+        start_index=global_frame_start_index,
+        task_index=task_index,
+        left_gripper_mapper=left_gripper_mapper,
+        right_gripper_mapper=right_gripper_mapper,
+    )
 
 
 def convert_single_h5_to_parquet(
         file_path: str,
         out_path: str,
         *,
-        mode: Literal["hand", "gripper"],
         global_frame_start_index: int,
         task_index: int,
         episode_index: int,
         force_fps: float | None = None,
         left_wrist_joint_id: int | Sequence[int] = 1,
         right_wrist_joint_id: int | Sequence[int] = 1,
-        left_fingertips_joint_ids: Sequence[int] | None = None,
-        right_fingertips_joint_ids: Sequence[int] | None = None,
         finger_chains: dict[str, list[int]] | None = None,
         left_gripper_mapper: Callable[[np.ndarray], np.ndarray] | None = None,
         right_gripper_mapper: Callable[[np.ndarray], np.ndarray] | None = None,
@@ -787,15 +719,12 @@ def convert_single_h5_to_parquet(
     """
     parquet_data = build_single_file_parquet_data(
         file_path=file_path,
-        mode=mode,
         global_frame_start_index=global_frame_start_index,
         task_index=task_index,
         episode_index=episode_index,
         force_fps=force_fps,
         left_wrist_joint_id=left_wrist_joint_id,
         right_wrist_joint_id=right_wrist_joint_id,
-        left_fingertips_joint_ids=left_fingertips_joint_ids,
-        right_fingertips_joint_ids=right_fingertips_joint_ids,
         finger_chains=finger_chains,
         left_gripper_mapper=left_gripper_mapper,
         right_gripper_mapper=right_gripper_mapper,
@@ -824,17 +753,16 @@ def main():
     import sys
 
     parser = argparse.ArgumentParser(
-        description="将 segment H5 动作文件批量转换为 LeRobot parquet 格式",
+        description="将 segment H5 动作文件批量转换为 LeRobot parquet 格式 (xyz+6D+grip, 20D)",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 示例:
-  %(prog)s example/
-  %(prog)s example/ --mode hand
+  %(prog)s example/ output/_segments
+  %(prog)s example/ output/_segments --force-fps 30
         """,
     )
     parser.add_argument("data_dir", help="数据采集文件夹 (如 example/)")
     parser.add_argument("segments_dir", help="中间产物目录 (如 output/_segments)")
-    parser.add_argument("--mode", choices=["hand", "gripper"], default="gripper", help="训练数据模式 (默认: gripper)")
     parser.add_argument("--force-fps", type=float, default=None,
                         help="强制将时间戳替换为均匀 N fps 间隔 (如 30)")
     args = parser.parse_args()
@@ -859,7 +787,6 @@ def main():
 
     global_frame_start_index = 0
     episode_index = 0
-    mode: Literal["hand", "gripper"] = args.mode
 
     import re
     _ep_num = re.compile(r"episode_(\d+)\.h5$")
@@ -884,7 +811,6 @@ def main():
         training_data = convert_single_h5_to_parquet(
             file_path=input_h5_path,
             out_path=output_path,
-            mode=mode,
             global_frame_start_index=global_frame_start_index,
             task_index=task_index,
             episode_index=episode_index,

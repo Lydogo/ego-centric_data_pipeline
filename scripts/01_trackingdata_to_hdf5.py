@@ -1,10 +1,7 @@
 #!/usr/bin/env python3
 """
 将 trackingData TXT 文件（JSON Lines 格式）解析为 HDF5：
-  - body_pose.h5    (24 个身体关节)
-  - hand_pose.h5    (左右手各 26 个关节)
-  - head_pose.h5    (头部 pose)
-  - tracking_pose.h5 (完整合并文件，含 head/body/hand 三个 group)
+  - tracking_pose.h5 (仅含 hand group：左右手各 26 个关节的位置/姿态/时间戳)
 
 处理步骤:
   1. 逐行解析 JSON，跳过首行元数据（含 SN、相机参数等）
@@ -12,6 +9,8 @@
   3. 坐标归零：以第一帧为原点，对所有位置做平移
   4. 去除 SN / RGBcamera / TrackerState / appState / Controller / Input 等内部字段
   5. 时间戳：timeStampNs 转为相对秒（从第一个数据帧开始计时）
+
+注意：本管线只需要左右手姿态，不解析 / 不存储 head 与 body 数据。
 """
 
 import argparse
@@ -23,7 +22,6 @@ import h5py
 import numpy as np
 
 
-BODY_JOINT_COUNT = 24
 HAND_JOINT_COUNT = 26
 
 _ZERO_POSE_7 = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
@@ -40,16 +38,10 @@ def _parse_pose_fast(pose_str: str) -> tuple:
 
 def load_tracking_txt(filepath: str):
     """
-    读取 trackingData TXT 文件，直接收集为 flat float 列表，
+    读取 trackingData TXT 文件，仅收集左右手 26 关节位姿，
     最后一次性转为 numpy 数组，避免逐元素创建小数组。
     """
     timestamps_ns: list[int] = []
-
-    # flat 列表：每帧追加 7 个 float (x,y,z,qx,qy,qz,qw)
-    head_flat: list[float] = []
-
-    # 每帧追加 24*7 个 float
-    body_flat: list[float] = []
 
     # 每帧追加 26*7 个 float；None 帧记录索引后填充
     left_flat: list[float] = []
@@ -75,33 +67,6 @@ def load_tracking_txt(filepath: str):
                 continue
 
             timestamps_ns.append(ts)
-
-            # ---- Head ----
-            head_info = data.get("Head")
-            if head_info:
-                pose_str = head_info.get("pose", "")
-                if pose_str:
-                    head_flat.extend(_parse_pose_fast(pose_str))
-                else:
-                    head_flat.extend(_ZERO_POSE_7)
-            else:
-                head_flat.extend(_ZERO_POSE_7)
-
-            # ---- Body (24 joints × 7) ----
-            body_info = data.get("Body")
-            joints = body_info.get("joints", []) if body_info else []
-            n_parsed = 0
-            for j in joints:
-                if n_parsed >= BODY_JOINT_COUNT:
-                    break
-                p_str = j.get("p", "")
-                if p_str:
-                    body_flat.extend(_parse_pose_fast(p_str))
-                else:
-                    body_flat.extend(_ZERO_POSE_7)
-                n_parsed += 1
-            for _ in range(BODY_JOINT_COUNT - n_parsed):
-                body_flat.extend(_ZERO_POSE_7)
 
             # ---- Hands (26 joints × 7 each) ----
             hand_info = data.get("Hand", {})
@@ -132,16 +97,7 @@ def load_tracking_txt(filepath: str):
 
     n = frame_idx
     if n == 0:
-        return timestamps_ns, None, None, None, None, None, None
-
-    # 一次性 reshape
-    head = np.array(head_flat, dtype=np.float64).reshape(n, 7)
-    head_pos = head[:, :3].copy()
-    head_ori = head[:, 3:].copy()
-
-    body = np.array(body_flat, dtype=np.float64).reshape(n, BODY_JOINT_COUNT, 7)
-    body_pos = body[:, :, :3].copy()
-    body_ori = body[:, :, 3:].copy()
+        return timestamps_ns, None, None
 
     left = np.array(left_flat, dtype=np.float64).reshape(n, HAND_JOINT_COUNT, 7)
     right = np.array(right_flat, dtype=np.float64).reshape(n, HAND_JOINT_COUNT, 7)
@@ -157,8 +113,7 @@ def load_tracking_txt(filepath: str):
     right_pos = right[:, :, :3].copy()
     right_ori = right[:, :, 3:].copy()
 
-    return timestamps_ns, head_pos, head_ori, body_pos, body_ori, \
-        (left_pos, left_ori), (right_pos, right_ori)
+    return timestamps_ns, (left_pos, left_ori), (right_pos, right_ori)
 
 
 def zero_origin(positions: np.ndarray) -> np.ndarray:
@@ -182,8 +137,7 @@ def convert(data_dir: str, output_dir: str, tracking_file: Path = None):
 
     input_path = tracking_file or _find_tracking_txt(data_dir)
     print(f"正在解析: {input_path}")
-    (timestamps_ns, head_pos, head_ori, body_pos, body_ori,
-     left_hand, right_hand) = load_tracking_txt(str(input_path))
+    timestamps_ns, left_hand, right_hand = load_tracking_txt(str(input_path))
 
     if timestamps_ns is None or len(timestamps_ns) == 0:
         print("错误: 未找到有效数据帧", file=sys.stderr)
@@ -196,23 +150,10 @@ def convert(data_dir: str, output_dir: str, tracking_file: Path = None):
     timestamps_s = (ts_array - ts_array[0]).astype(np.float64) / 1e9
 
     # 坐标归零
-    head_pos = zero_origin(head_pos)
-    body_pos = zero_origin(body_pos)
     left_pos = zero_origin(left_hand[0])
     right_pos = zero_origin(right_hand[0])
 
-    # 按 group 组织数据
     groups = {
-        "head": {
-            "timestamps": timestamps_s,
-            "positions": head_pos,
-            "orientations": head_ori,
-        },
-        "body": {
-            "timestamps": timestamps_s,
-            "positions": body_pos,
-            "orientations": body_ori,
-        },
         "hand": {
             "timestamps": timestamps_s,
             "left_positions": left_pos,
@@ -230,7 +171,7 @@ def convert(data_dir: str, output_dir: str, tracking_file: Path = None):
             for key, arr in datasets.items():
                 g.create_dataset(key, data=arr, **compress)
 
-    print(f"完成! {n_frames} 帧 → tracking_pose.h5")
+    print(f"完成! {n_frames} 帧 → tracking_pose.h5 (仅 hand group)")
 
 
 def run(data_dir: Path, output_dir: Path, context=None):
@@ -241,14 +182,14 @@ def run(data_dir: Path, output_dir: Path, context=None):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="将 trackingData TXT 转换为 body_pose / hand_pose / head_pose HDF5 文件"
+        description="将 trackingData TXT 转换为只含左右手的 tracking_pose.h5"
     )
     parser.add_argument("data_dir", help="采集数据根目录 (如 test_data)")
     parser.add_argument(
         "-o",
         "--output",
         default=None,
-        help="输出路径: 可为目录 (默认: <data_dir>)",
+        help="输出路径: 可为目录 (默认: <data_dir>/processed)",
     )
     parser.add_argument(
         "--tracking-file",
