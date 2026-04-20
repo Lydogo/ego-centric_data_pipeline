@@ -4,12 +4,13 @@ Pico EgoData → LeRobot v2.1 一键处理流水线
 
 用法:
   # 递归处理顶层目录下所有采集会话，输出保留原始目录结构
-  python run_pipeline.py /mnt/data/220 /output/220 --skip-idle --mode hand
+  python run_pipeline.py /mnt/data/220 /output/220 --skip-idle
 
   # 处理 + 自动合并为一个数据集
-  python run_pipeline.py /mnt/data/220 /output/220 --auto-merge --skip-idle --mode hand
+  python run_pipeline.py /mnt/data/220 /output/220 --auto-merge --skip-idle
 
 流水线步骤:
+  Q. 硬过滤 (始终运行): 读取 quality_inspection.json, 未通过硬指标则跳过 (保留所有 A/B/C 等级)
   0. 修正 tracking 时间戳偏移  (补偿管线延迟)
   1. tracking TXT → HDF5  &  视频去畸变  (可并行)
   2. 按标注切分 → episode 视频 + 动作 H5
@@ -19,6 +20,7 @@ Pico EgoData → LeRobot v2.1 一键处理流水线
 """
 
 import argparse
+import json
 import os
 import subprocess
 import sys
@@ -28,6 +30,45 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 SCRIPTS_DIR = Path(__file__).resolve().parent / "scripts"
+_SCRIPTS_DIR_STR = str(SCRIPTS_DIR)
+if _SCRIPTS_DIR_STR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR_STR)
+
+from quality_filter import hard_filter, compute_quality_score
+
+
+class _QualitySkipped(Exception):
+    """硬过滤未通过时抛出，用于在 pipeline 内部中断当前会话。"""
+    pass
+
+
+def inspect_quality(data_dir: Path) -> tuple[str | None, bool, str]:
+    """
+    读取 quality_inspection.json，返回 (quality_level, hard_passed, message)。
+
+    - quality_level: "A"/"B"/"C"，若无质检文件则为 None
+    - hard_passed: 仅表示是否通过硬过滤
+    - message: 诊断说明
+    """
+    qi_path = data_dir / "quality_inspection.json"
+    if not qi_path.exists():
+        return None, True, "quality_inspection.json 不存在, 跳过质量检查"
+
+    try:
+        with open(qi_path, "r", encoding="utf-8") as f:
+            qi = json.load(f)
+    except (json.JSONDecodeError, IOError) as e:
+        return None, False, f"quality_inspection.json 读取失败: {e}"
+
+    hf = hard_filter(qi)
+    if not hf.passed:
+        return None, False, f"硬过滤淘汰: {', '.join(hf.reasons)}"
+
+    qs = compute_quality_score(qi)
+    return qs.grade, True, (
+        f"质量等级 {qs.grade} (总分={qs.overall:.1f} 视觉={qs.visual:.0f} "
+        f"动作={qs.action:.0f} 时序={qs.temporal:.0f} 内容={qs.content:.0f})"
+    )
 
 
 def _run(cmd: list[str], step_label: str) -> None:
@@ -127,7 +168,7 @@ def step1(data_dir: Path, middle_dir: Path, py: str, *,
     ])
 
 
-def step2(data_dir: Path, segments_dir: Path, middle_dir: Path, py: str, *, skip_idle: bool, skip_inspect: bool, target_fps: float | None = None) -> None:
+def step2(data_dir: Path, segments_dir: Path, middle_dir: Path, py: str, *, skip_idle: bool, skip_inspect: bool, target_fps: float | None = None, quality_level: str | None = None) -> None:
     """2: 按标注切分 episodes"""
     cmd = [py, str(SCRIPTS_DIR / "02_video_hdf5_segment.py"), str(data_dir), str(segments_dir),
            "--middle-dir", str(middle_dir)]
@@ -137,13 +178,14 @@ def step2(data_dir: Path, segments_dir: Path, middle_dir: Path, py: str, *, skip
         cmd.append("--skip-inspect")
     if target_fps is not None:
         cmd += ["--target-fps", str(target_fps)]
+    if quality_level is not None:
+        cmd += ["--quality-level", str(quality_level)]
     _run(cmd, "Step 2: 按标注切分 episodes")
 
 
-def step3(data_dir: Path, segments_dir: Path, py: str, *, mode: str, force_fps: float | None = None) -> None:
-    """3: H5 → Parquet"""
-    cmd = [py, str(SCRIPTS_DIR / "03_hdf5_to_parquet.py"), str(data_dir), str(segments_dir),
-           "--mode", mode]
+def step3(data_dir: Path, segments_dir: Path, py: str, *, force_fps: float | None = None) -> None:
+    """3: H5 → Parquet (输出 xyz+6D rotation+gripper, 双手 20D)"""
+    cmd = [py, str(SCRIPTS_DIR / "03_hdf5_to_parquet.py"), str(data_dir), str(segments_dir)]
     if force_fps is not None:
         cmd += ["--force-fps", str(force_fps)]
     _run(cmd, "Step 3: H5 → Parquet")
@@ -224,6 +266,17 @@ def run_single(args, data_dir: Path, output_dir: Path) -> None:
     if not data_dir.is_dir():
         print(f"错误: 输入目录不存在: {data_dir}", file=sys.stderr)
         sys.exit(1)
+
+    quality_level, hard_passed, quality_msg = inspect_quality(data_dir)
+    if not hard_passed:
+        print(f"\n  ⊘ 硬过滤未通过, 跳过: {quality_msg}")
+        raise _QualitySkipped(quality_msg)
+
+    if quality_level is not None:
+        print(f"\n  ✓ 质量检查通过: {quality_msg}")
+    else:
+        print(f"\n  ✓ 质量检查: {quality_msg}")
+
     output_dir.mkdir(parents=True, exist_ok=True)
 
     camera_params_file = args.camera_params or _find_camera_params(data_dir)
@@ -234,7 +287,6 @@ def run_single(args, data_dir: Path, output_dir: Path) -> None:
     print(f"  输入目录:  {data_dir}")
     print(f"  输出目录:  {output_dir}")
     print(f"  中间产物:  {middle_dir} / {segments_dir}")
-    print(f"  模式:      {args.mode}")
     print(f"  帧率:      {args.fps}")
     print(f"  相机参数:  {camera_params_file}")
     print(f"  时间偏移:  {args.time_offset}s")
@@ -251,9 +303,9 @@ def run_single(args, data_dir: Path, output_dir: Path) -> None:
 
     step2(data_dir, segments_dir, middle_dir, py,
           skip_idle=args.skip_idle, skip_inspect=args.skip_inspect,
-          target_fps=args.fps)
+          target_fps=args.fps, quality_level=quality_level)
 
-    step3(data_dir, segments_dir, py, mode=args.mode, force_fps=args.fps)
+    step3(data_dir, segments_dir, py, force_fps=args.fps)
 
     step4(segments_dir, output_dir, py, video_key=args.video_key)
 
@@ -305,7 +357,6 @@ def run_all(args) -> None:
     for i, s in enumerate(sessions, 1):
         rel = s.relative_to(parent_dir)
         print(f"    {i}. {rel}")
-    print(f"  模式:       {args.mode}")
     print(f"  并行:       {args.workers} workers")
     print(f"  Python:     {py}")
     print("=" * 60)
@@ -313,6 +364,7 @@ def run_all(args) -> None:
     batch_t0 = time.time()
     succeeded: list[str] = []
     failed: list[tuple[str, str]] = []
+    skipped: list[tuple[str, str]] = []
     session_output_dirs: list[Path] = []
     results_lock = threading.Lock()
 
@@ -327,6 +379,9 @@ def run_all(args) -> None:
             with results_lock:
                 succeeded.append(str(rel_path))
                 session_output_dirs.append(session_output)
+        except _QualitySkipped as e:
+            with results_lock:
+                skipped.append((str(rel_path), str(e)))
         except SystemExit as e:
             with results_lock:
                 if e.code != 0:
@@ -385,6 +440,10 @@ def run_all(args) -> None:
     if succeeded:
         for name in succeeded:
             print(f"    ✓ {name}")
+    if skipped:
+        print(f"  硬过滤跳过: {len(skipped)}/{len(sessions)}")
+        for name, reason in skipped:
+            print(f"    ⊘ {name}: {reason}")
     if failed:
         print(f"  失败: {len(failed)}/{len(sessions)}")
         for name, reason in failed:
@@ -404,10 +463,10 @@ def main():
         epilog="""
 示例:
   # 递归处理顶层目录下所有采集会话
-  %(prog)s /mnt/data/220 /output/220 --skip-idle --mode hand
+  %(prog)s /mnt/data/220 /output/220 --skip-idle
 
   # 处理 + 自动合并为一个数据集
-  %(prog)s /mnt/data/220 /output/220 --auto-merge --skip-idle --mode hand
+  %(prog)s /mnt/data/220 /output/220 --auto-merge --skip-idle
         """,
     )
     parser.add_argument("data_dir", type=str,
@@ -426,8 +485,6 @@ def main():
     g_data = parser.add_argument_group("数据选项")
     g_data.add_argument("--camera-params", default=None,
                         help="相机参数文件路径（默认自动查找 data_dir 下的 camera_params*.json）")
-    g_data.add_argument("--mode", choices=["hand", "gripper"], default="gripper",
-                        help="训练数据模式 (默认: gripper)")
     g_data.add_argument("--fps", type=int, default=30,
                         help="数据集帧率 (默认: 30): 统一 parquet 时间戳间隔、视频帧率、meta 声明")
     g_data.add_argument("--video-key", default="observation.images.cam_high",
