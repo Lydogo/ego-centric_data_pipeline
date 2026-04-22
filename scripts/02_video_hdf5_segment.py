@@ -299,18 +299,54 @@ def insert_task_prompt_into_h5(
         f.attrs["task_prompt"] = task_prompt
 
 
-def build_quality_task_prompt(task_prompt: str, quality_level: str | None) -> str:
-    """
-    在 task prompt 最前面增加质量等级前缀：
-        quality_level: A; <original task prompt>
+# 用于幂等去重的旧/新前缀正则:
+#   旧格式: "quality_level: A; ..."
+#   新格式: "quality: 5; skill: ...; hand: ...; target_object: ...; type: human; ..."
+_OLD_QUALITY_LEVEL_RE = re.compile(
+    r"^\s*quality_level\s*:\s*[ABC]\s*;\s*",
+    flags=re.IGNORECASE,
+)
+_NEW_PROMPT_PREFIX_RE = re.compile(
+    r"^\s*"
+    r"(?:quality\s*:\s*\d\s*;\s*)?"
+    r"(?:skill\s*:\s*[^;]+;\s*)?"
+    r"(?:hand\s*:\s*[^;]+;\s*)?"
+    r"(?:target_object\s*:\s*[^;]+;\s*)?"
+    r"(?:type\s*:\s*[^;]+;\s*)?",
+    flags=re.IGNORECASE,
+)
 
-    若原 prompt 已带该前缀（重复跑管线），会先去重后再写入，保证幂等。
+
+def build_task_prompt(seg: "Segment", quality: int | None) -> str:
     """
-    base = str(task_prompt or "").strip()
-    base = re.sub(r"^\s*quality_level\s*:\s*[ABC]\s*;\s*", "", base, flags=re.IGNORECASE)
-    if quality_level is None:
-        return base
-    return f"quality_level: {quality_level}; {base}"
+    构建带结构化前缀的 task prompt，最终格式形如:
+        quality: 0~5; skill: Hover; hand: both; target_object: shelf; type: human; <action_description_en>
+
+    字段约定:
+      - quality        : 0~5 数值, 由质检总分映射 (见 quality_filter.score_to_quality)
+                         为 None 时省略该字段
+      - skill          : 来自 atomic_action
+      - hand           : 来自 interacting_hand (例如 left_hand / right_hand / both / none)
+      - target_object  : 来自 target_object_class, 为 null 时写作 "none"
+      - type           : 默认词条 "human"
+
+    若原 prompt 已带前缀(重复跑管线), 会先去重后再写入, 保证幂等。
+    """
+    base = str(seg.action_description_en or "").strip()
+    base = _OLD_QUALITY_LEVEL_RE.sub("", base)
+    base = _NEW_PROMPT_PREFIX_RE.sub("", base).lstrip()
+
+    target_object = seg.target_object_class if seg.target_object_class else "none"
+
+    fields: list[str] = []
+    if quality is not None:
+        fields.append(f"quality: {int(quality)}")
+    fields.append(f"skill: {seg.atomic_action}")
+    fields.append(f"hand: {seg.interacting_hand}")
+    fields.append(f"target_object: {target_object}")
+    fields.append("type: human")
+
+    return "; ".join(fields) + "; " + base
 
 def run_segment_pipeline(
     json_path: str,
@@ -322,7 +358,7 @@ def run_segment_pipeline(
     skip_idle: bool = False,
     skip_inspect: bool = False,
     target_fps: float | None = None,
-    quality_level: str | None = None,
+    quality: int | None = None,
 ) -> None:
     """
         Args:
@@ -399,10 +435,7 @@ def run_segment_pipeline(
         print(f"clipped action {seg.id} from {clip_action_indices[0]} to {clip_action_indices[-1]}")
 
         # 插入任务提示词
-        task_prompt = build_quality_task_prompt(
-            task_prompt=seg.action_description_en,
-            quality_level=quality_level,
-        )
+        task_prompt = build_task_prompt(seg=seg, quality=quality)
         insert_task_prompt_into_h5(
             task_prompt=task_prompt,
             h5_file=output_action_h5,
@@ -436,8 +469,8 @@ def main():
     parser.add_argument("--skip-inspect", action="store_true", help="跳过 Inspect 片段")
     parser.add_argument("--target-fps", type=float, default=None,
                         help="目标帧率: 低于此帧率的视频将在切分时一并完成帧率转换 (总帧数不变, 时长按比例缩短)")
-    parser.add_argument("--quality-level", choices=["A", "B", "C"], default=None,
-                        help="质量等级前缀，写入 task_prompt 头部 (quality_level: X; ...)")
+    parser.add_argument("--quality", type=int, choices=[0, 1, 2, 3, 4, 5], default=None,
+                        help="质量等级 (0~5), 写入 task_prompt 头部 quality 字段; 不指定则省略 quality 字段")
     args = parser.parse_args()
 
     import sys
@@ -478,7 +511,7 @@ def main():
         skip_idle=args.skip_idle,
         skip_inspect=args.skip_inspect,
         target_fps=args.target_fps,
-        quality_level=args.quality_level,
+        quality=args.quality,
     )
     print(f"总耗时: {time.time() - start_time:.2f} 秒")
 

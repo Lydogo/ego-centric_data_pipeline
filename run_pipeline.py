@@ -34,7 +34,7 @@ _SCRIPTS_DIR_STR = str(SCRIPTS_DIR)
 if _SCRIPTS_DIR_STR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR_STR)
 
-from quality_filter import hard_filter, compute_quality_score
+from quality_filter import hard_filter, compute_quality_score, score_to_quality
 
 
 class _QualitySkipped(Exception):
@@ -42,11 +42,12 @@ class _QualitySkipped(Exception):
     pass
 
 
-def inspect_quality(data_dir: Path) -> tuple[str | None, bool, str]:
+def inspect_quality(data_dir: Path) -> tuple[int | None, bool, str]:
     """
-    读取 quality_inspection.json，返回 (quality_level, hard_passed, message)。
+    读取 quality_inspection.json，返回 (quality, hard_passed, message)。
 
-    - quality_level: "A"/"B"/"C"，若无质检文件则为 None
+    - quality: 0~5 数值化质量等级 (由总分映射, 见 quality_filter.score_to_quality)；
+               若无质检文件则为 None
     - hard_passed: 仅表示是否通过硬过滤
     - message: 诊断说明
     """
@@ -65,8 +66,9 @@ def inspect_quality(data_dir: Path) -> tuple[str | None, bool, str]:
         return None, False, f"硬过滤淘汰: {', '.join(hf.reasons)}"
 
     qs = compute_quality_score(qi)
-    return qs.grade, True, (
-        f"质量等级 {qs.grade} (总分={qs.overall:.1f} 视觉={qs.visual:.0f} "
+    quality = score_to_quality(qs.overall)
+    return quality, True, (
+        f"质量等级 {qs.grade}/quality={quality} (总分={qs.overall:.1f} 视觉={qs.visual:.0f} "
         f"动作={qs.action:.0f} 时序={qs.temporal:.0f} 内容={qs.content:.0f})"
     )
 
@@ -168,7 +170,7 @@ def step1(data_dir: Path, middle_dir: Path, py: str, *,
     ])
 
 
-def step2(data_dir: Path, segments_dir: Path, middle_dir: Path, py: str, *, skip_idle: bool, skip_inspect: bool, target_fps: float | None = None, quality_level: str | None = None) -> None:
+def step2(data_dir: Path, segments_dir: Path, middle_dir: Path, py: str, *, skip_idle: bool, skip_inspect: bool, target_fps: float | None = None, quality: int | None = None) -> None:
     """2: 按标注切分 episodes"""
     cmd = [py, str(SCRIPTS_DIR / "02_video_hdf5_segment.py"), str(data_dir), str(segments_dir),
            "--middle-dir", str(middle_dir)]
@@ -178,8 +180,8 @@ def step2(data_dir: Path, segments_dir: Path, middle_dir: Path, py: str, *, skip
         cmd.append("--skip-inspect")
     if target_fps is not None:
         cmd += ["--target-fps", str(target_fps)]
-    if quality_level is not None:
-        cmd += ["--quality-level", str(quality_level)]
+    if quality is not None:
+        cmd += ["--quality", str(quality)]
     _run(cmd, "Step 2: 按标注切分 episodes")
 
 
@@ -267,12 +269,12 @@ def run_single(args, data_dir: Path, output_dir: Path) -> None:
         print(f"错误: 输入目录不存在: {data_dir}", file=sys.stderr)
         sys.exit(1)
 
-    quality_level, hard_passed, quality_msg = inspect_quality(data_dir)
+    quality, hard_passed, quality_msg = inspect_quality(data_dir)
     if not hard_passed:
         print(f"\n  ⊘ 硬过滤未通过, 跳过: {quality_msg}")
         raise _QualitySkipped(quality_msg)
 
-    if quality_level is not None:
+    if quality is not None:
         print(f"\n  ✓ 质量检查通过: {quality_msg}")
     else:
         print(f"\n  ✓ 质量检查: {quality_msg}")
@@ -303,7 +305,7 @@ def run_single(args, data_dir: Path, output_dir: Path) -> None:
 
     step2(data_dir, segments_dir, middle_dir, py,
           skip_idle=args.skip_idle, skip_inspect=args.skip_inspect,
-          target_fps=args.fps, quality_level=quality_level)
+          target_fps=args.fps, quality=quality)
 
     step3(data_dir, segments_dir, py, force_fps=args.fps)
 

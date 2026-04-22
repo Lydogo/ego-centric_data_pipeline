@@ -35,8 +35,19 @@ python run_pipeline.py <data_dir> <output_dir> [选项]
 当会话目录中存在 `quality_inspection.json` 时，管线会自动执行质量检查：
 
 - **硬过滤未通过**：该会话会被直接跳过，不进入后续 step0~step5。
-- **硬过滤通过**：会计算质量等级，并在每个 episode 的 `task_prompt` 前增加前缀：
-  `quality_level: A/B/C; <原始任务描述>`。所有等级（A/B/C）的会话都会被处理，下游可按 `task_prompt` 前缀按需筛选/加权。
+- **硬过滤通过**：会计算质量等级（数值 0~5），并在每个 episode 的 `task_prompt` 前增加结构化前缀，例如：
+
+  `quality: 5; skill: Hover; hand: both; target_object: shelf; type: human; Hands hovering in front of the shelf, palms facing the shelf`
+
+  字段含义：
+
+  - `quality`        — 0~5 数值，由质检总分映射（见下方分级规则）
+  - `skill`          — 来自 `segments_description.json` 的 `atomic_action`
+  - `hand`           — 来自 `interacting_hand`（`left_hand` / `right_hand` / `both` / `none`）
+  - `target_object`  — 来自 `target_object_class`，为 `null` 时写作 `none`
+  - `type`           — 默认词条 `human`
+
+  所有未被硬过滤淘汰的会话都会被处理，下游可按 `task_prompt` 前缀按需筛选/加权。
 
 ### 常用示例
 
@@ -58,11 +69,16 @@ python run_pipeline.py /cpfs_infra/shared/liyiduo/ws/pico_egodata_pipeline/222 /
 
 ### 质量分级规则
 
-当前 `quality_filter.py` 分级阈值为：
+当前 `quality_filter.py` 同时给出字母等级 (`A`/`B`/`C`) 与写入 `task_prompt` 用的 0~5 数值（左闭右开）：
 
-- `A`: overall >= 95
-- `B`: 90 <= overall < 95
-- `C`: overall < 90
+| `overall` 总分     | 字母等级 | `quality` 数值 |
+|--------------------|---------|----------------|
+| `>= 95`            | A       | 5              |
+| `[90, 95)`         | B       | 4              |
+| `[85, 90)`         | -       | 3              |
+| `[80, 85)`         | -       | 2              |
+| `[70, 80)`         | C       | 1              |
+| `< 70`             | C       | 0              |
 
 ## 输出结构
 
@@ -87,7 +103,7 @@ output_dir/                                              # 保留原始目录层
 
 - **视频帧率自动对齐**：当 `--fps` 指定的数据集帧率高于源视频帧率时（如源视频 25fps、数据集目标 30fps），Step 2 在切分视频时会一并完成帧率转换（`setpts=N/{fps}/TB -bf 0`），确保每帧 PTS 精确为 `N/fps`、无 B 帧偏移。总帧数保持不变，视频时长按比例缩短。Step 4 仅做文件复制与目录重组，不再重复编码。
 - **合并数据集使用软链接**：`05_merge_lerobot_datasets.py`（即 `--auto-merge` 调用的合并脚本）对视频文件使用**符号链接（symlink）**而非复制，以节省存储空间。因此**不要随意删除原始的单会话数据集**，否则合并后的数据集中视频链接会失效。
-- **质量前缀写入位置**：`quality_level: X; ...` 前缀会写入 action H5 的 `task_prompt` 属性，并最终体现在 `action_parquets/tasks.jsonl` 与 `meta/tasks.jsonl` 中。
+- **质量前缀写入位置**：`quality: X; skill: ...; hand: ...; target_object: ...; type: human; ...` 前缀会写入 action H5 的 `task_prompt` 属性，并最终体现在 `action_parquets/tasks.jsonl` 与 `meta/tasks.jsonl` 中。
 
 ## 输入数据要求
 
